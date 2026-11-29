@@ -136,6 +136,16 @@ describe("Backup and restore", () => {
       provider_name: "provtab",
       provider_cfg: { middle_name: "Robinette" },
     });
+    await getState()!.refresh_tables();
+    // a key to a provider table has no foreign key constraint to restore
+    const joeFans = await Table.create("JoeFans");
+    await Field.create({
+      table: joeFans,
+      name: "joe",
+      label: "Joe",
+      type: "Key to JoeTable",
+    });
+    await joeFans.insertRow({ joe: "Robinette" });
 
     await User.table.update({
       min_role_read: 40,
@@ -222,6 +232,13 @@ describe("Backup and restore", () => {
     const tp = Table.findOne({ name: "JoeTable" });
     expect(tp?.provider_name).toBe("provtab");
     expect(tp?.provider_cfg?.middle_name).toBe("Robinette");
+    const fans = Table.findOne({ name: "JoeFans" });
+    assertIsSet(fans);
+    expect(fans.getField("joe")?.reftable_name).toBe("JoeTable");
+    const fan = await fans.getJoinedRow({
+      joinFields: { joe_age: { ref: "joe", target: "age" } },
+    });
+    expect(fan?.joe_age).toBe(36);
 
     expect(staff!.checkPassword("ghrarhr54hg")).toBe(true);
     expect(User.table.min_role_read).toBe(40);

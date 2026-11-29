@@ -67,6 +67,16 @@ const readKey = (v: any, field: Field): string | null | ErrorMessage => {
 };
 
 /**
+ * Keys to external or provided tables have no foreign key constraint: the
+ * referenced table is not an SQL relation.
+ */
+const isExternalOrProvidedTable = (tableName?: string): boolean => {
+  if (!tableName) return false;
+  const table = Table.findOne({ name: tableName });
+  return !!(table?.external || table?.provider_name);
+};
+
+/**
  * Field Class
  * @category saltcorn-data
  */
@@ -889,7 +899,11 @@ class Field implements AbstractField {
    * @returns {Promise<void>}
    */
   async alter_sql_type(new_field: Field) {
-    if (new_field.is_fkey && new_field?.reftable_name && !new_field.reftable) {
+    if (
+      new_field.is_fkey &&
+      new_field?.reftable_name &&
+      new_field.reftable?.name !== new_field.reftable_name
+    ) {
       const refTable = Table.findOne(new_field?.reftable_name)!;
       new_field.reftable = refTable;
       new_field.reftype = refTable.pk_type.name;
@@ -935,7 +949,9 @@ class Field implements AbstractField {
       this.type &&
       typeof this.type !== "string" &&
       new_field.reftype === this?.type.name &&
-      new_field?.reftable_name
+      new_field?.reftable_name &&
+      // no constraint to add: falls through to a plain column type change
+      !isExternalOrProvidedTable(new_field.reftable_name)
     ) {
       if (
         db.text_requires_length_for_index &&
@@ -976,20 +992,31 @@ class Field implements AbstractField {
       (new_field.on_delete_sql !== this.on_delete_sql ||
         new_field.reftable_name !== this.reftable_name)
     ) {
-      //add or remove on delete cascade - https://stackoverflow.com/a/10356720
-      await db.replaceForeignKey({
-        qTable: `${schema}"${sqlsanitize(this.table.name)}"`,
-        oldConName: `${sqlsanitize(this.table.name)}_${sqlsanitize(
-          this.name
-        )}_fkey`,
-        newConName: `${sqlsanitize(new_field!.table!.name)}_${sqlsanitize(
-          new_field.name
-        )}_fkey`,
-        colName: sqlsanitize(new_field.name),
-        qRefTable: `${schema}"${sqlsanitize(new_field!.reftable_name)}"`,
-        refCol: new_field!.refname,
-        onDelete: new_field.on_delete_sql,
-      });
+      const qTable = `${schema}"${sqlsanitize(this.table.name)}"`;
+      const oldConName = `${sqlsanitize(this.table.name)}_${sqlsanitize(
+        this.name
+      )}_fkey`;
+      // keys to external or provided tables have no constraint to replace
+      const fromProvided = isExternalOrProvidedTable(this.reftable_name);
+      const toProvided = isExternalOrProvidedTable(new_field.reftable_name);
+      if (toProvided) {
+        if (!fromProvided) await db.dropForeignKeyIfExists(qTable, oldConName);
+      } else if (fromProvided) {
+        await new_field.enable_fkey_constraint(this.table);
+      } else {
+        //add or remove on delete cascade - https://stackoverflow.com/a/10356720
+        await db.replaceForeignKey({
+          qTable,
+          oldConName,
+          newConName: `${sqlsanitize(new_field!.table!.name)}_${sqlsanitize(
+            new_field.name
+          )}_fkey`,
+          colName: sqlsanitize(new_field.name),
+          qRefTable: `${schema}"${sqlsanitize(new_field!.reftable_name)}"`,
+          refCol: new_field!.refname,
+          onDelete: new_field.on_delete_sql,
+        });
+      }
     } else {
       const qTable = `${schema}"${sqlsanitize(this.table.name)}"`;
       const qCol = `"${sqlsanitize(this.name)}"`;
@@ -1304,7 +1331,11 @@ class Field implements AbstractField {
    * @returns {Promise<void>}
    */
   async enable_fkey_constraint(table: Table) {
-    if (this.is_fkey && db.supports_alter_table) {
+    if (
+      this.is_fkey &&
+      db.supports_alter_table &&
+      !isExternalOrProvidedTable(this.reftable_name)
+    ) {
       if (!this.reftable_name) {
         throw new Error(
           "To enable a foreign key constraint, the 'reftable_name' must be set."
