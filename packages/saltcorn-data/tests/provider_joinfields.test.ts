@@ -206,3 +206,101 @@ describe("stored calculated fields onto provider table", () => {
     expect(row?.owner_author_h).toBe("Herman Melville");
   });
 });
+
+// Keys to a provider table have no foreign key constraint, so changing a
+// field's type to or from one must not add or replace a constraint on it.
+describe("changing field type to and from key to provider table", () => {
+  const tcTable = () => {
+    const t = Table.findOne({ name: "ProvTypeChange" });
+    assertIsSet(t);
+    return t;
+  };
+  // as routes/fields.ts calls it: "Key to X" becomes {type: "Key", reftable_name}
+  const changeType = async (
+    name: string,
+    type: string,
+    reftable_name?: string
+  ) => {
+    const field = tcTable().getField(name);
+    assertIsSet(field);
+    await field.update(reftable_name ? { type, reftable_name } : { type });
+    await getState()!.refresh_tables();
+    const changed = tcTable().getField(name);
+    assertIsSet(changed);
+    return changed;
+  };
+  const lookup = async (ref: string, target: string) => {
+    const rows = await tcTable().getJoinedRows({
+      where: { id: 1 },
+      joinFields: { jv: { ref, target } },
+    });
+    return rows[0]?.jv;
+  };
+  it("creates table", async () => {
+    const tc = await Table.create("ProvTypeChange");
+    await Field.create({
+      table: tc,
+      name: "int_to_key",
+      label: "I",
+      type: "Integer",
+    });
+    await Field.create({
+      table: tc,
+      name: "book_to_prov",
+      label: "B",
+      type: "Key to books",
+    });
+    await Field.create({
+      table: tc,
+      name: "prov_to_book",
+      label: "P",
+      type: "Key to ProvPeople",
+    });
+    await Field.create({
+      table: tc,
+      name: "prov_to_int",
+      label: "Q",
+      type: "Key to ProvPeople",
+    });
+    await getState()!.refresh_tables();
+    await tcTable().insertRow({
+      int_to_key: 1,
+      book_to_prov: 2,
+      prov_to_book: 1,
+      prov_to_int: 2,
+    });
+  });
+  it("changes Integer to key to provider table", async () => {
+    const f = await changeType("int_to_key", "Key", "ProvPeople");
+    expect(f.is_fkey).toBe(true);
+    expect(f.reftable_name).toBe("ProvPeople");
+    expect(await lookup("int_to_key", "name")).toBe("Alice");
+  });
+  it("changes key to table to key to provider table", async () => {
+    const f = await changeType("book_to_prov", "Key", "ProvPeople");
+    expect(f.reftable_name).toBe("ProvPeople");
+    expect(await lookup("book_to_prov", "name")).toBe("Bob");
+    // the books constraint is gone: no book has id 99
+    if (!db.isSQLite) {
+      const id = await tcTable().insertRow({ book_to_prov: 99 });
+      await tcTable().deleteRows({ id });
+    }
+  });
+  it("changes key to provider table to key to table", async () => {
+    const f = await changeType("prov_to_book", "Key", "books");
+    expect(f.reftable_name).toBe("books");
+    expect(await lookup("prov_to_book", "author")).toBe("Herman Melville");
+    // the books constraint is in place: no book has id 99
+    if (!db.isSQLite)
+      await expect(tcTable().insertRow({ prov_to_book: 99 })).rejects.toThrow();
+  });
+  it("changes key to provider table to Integer", async () => {
+    const f = await changeType("prov_to_int", "Integer");
+    expect(f.is_fkey).toBe(false);
+    const row = await tcTable().getRow({ id: 1 });
+    expect(row?.prov_to_int).toBe(2);
+  });
+  it("enables fkey constraints on a table with a key to provider table", async () => {
+    await addrTable().enable_fkey_constraints();
+  });
+});
