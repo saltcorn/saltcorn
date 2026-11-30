@@ -687,6 +687,9 @@ export const copyToJson = async (
   FROM "${getTenantSchema()}"."${sqlsanitize(tableName)}") TO STDOUT`;
   sql_log(sql);
   const stream = (client || getMyClient()).query(copyStreams.to(sql));
+  // replacestream decodes each chunk on its own, so a multi-byte character
+  // split between two chunks would become U+FFFD. Decode the stream as a whole.
+  stream.setEncoding("utf8");
 
   return await pipeline(stream, replace("\\\\", "\\"), fileStream);
 };
