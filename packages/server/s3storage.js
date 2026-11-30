@@ -30,8 +30,11 @@ export default {
 
       // Create multer function
       const s3upload = multer({
+        // decode multipart filenames as UTF-8, as the local storage path does
+        defParamCharset: "utf8",
         storage: multerS3({
           s3: getS3Client(),
+          contentType: multerS3.AUTO_CONTENT_TYPE,
           bucket: getState().getConfig("storage_s3_bucket"),
           metadata: function (req, file, cb) {
             cb(null, { fieldName: file.fieldname });
