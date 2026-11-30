@@ -2898,7 +2898,11 @@ const json_list_to_external_table = (
         else if (v?.lt) return x[k] < +v.lt;
         else if (v?.gt && v?.equal) return x[k] >= +v.gt;
         else if (v?.gt) return x[k] > +v.gt;
-        else if (v?.ilike) return (x[k] || "").includes(v.ilike);
+        else if (v?.ilike)
+          // case-insensitive, like SQL ILIKE
+          return String(x[k] ?? "")
+            .toLowerCase()
+            .includes(String(v.ilike).toLowerCase());
         else return x[k] == v;
       };
     const data_filtered =

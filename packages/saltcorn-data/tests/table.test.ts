@@ -2602,6 +2602,16 @@ describe("external tables", () => {
     });
     expect(rows2.length).toBe(2);
   });
+  it("should query with ilike, ignoring case", async () => {
+    const table = Table.findOne({ name: "exttab" })!;
+    assertIsSet(table);
+    const rows0 = await table.getRows({ name: { ilike: "al" } });
+    expect(rows0.map((r) => r.name)).toEqual(["Alex"]);
+    const rows1 = await table.getRows({ name: { ilike: "SAM" } });
+    expect(rows1.map((r) => r.name)).toEqual(["Sam"]);
+    const rows2 = await table.getRows({ name: { ilike: "Hom" } });
+    expect(rows2.map((r) => r.name)).toEqual(["Homer"]);
+  });
   it("should build view", async () => {
     const table = Table.findOne({ name: "exttab" })!;
     assertIsSet(table);
