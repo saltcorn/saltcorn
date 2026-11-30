@@ -308,6 +308,8 @@ const encodeMetadata = (meta: MetadataInput): Record<string, string> => {
   for (const [key, storageKey] of Object.entries(META_KEYS)) {
     const value = (meta as any)[key];
     if (typeof value === "undefined" || value === null) continue;
+    // HTTP header values must be printable ASCII; fileFromS3Head falls back to basename(key)
+    if (key === "filename" && !/^[\x20-\x7e]*$/.test(`${value}`)) continue;
     result[storageKey] = `${value}`;
   }
   return result;
