@@ -5,10 +5,119 @@ import {
   getS3Client,
   getServeUrl as getS3ServeUrl,
   deleteObject as deleteS3Object,
+  downloadBuffer,
+  uploadBuffer,
 } from "@saltcorn/data/models/internal/s3_helpers";
+import db from "@saltcorn/data/db";
 import fileUpload from "express-fileupload";
+import resizer from "resize-with-sharp-or-jimp";
 import { v4 as uuidv4 } from "uuid";
 import fs from "fs";
+import path from "path";
+
+// stored type may be missing or application/octet-stream (e.g. .jfif), so fall back to the extension
+const imageTypesByExt = {
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  jfif: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
+  gif: "image/gif",
+  avif: "image/avif",
+  bmp: "image/bmp",
+  tif: "image/tiff",
+  tiff: "image/tiff",
+};
+const resizableType = (file) => {
+  if (file.mimetype === "image/svg+xml") return null;
+  if (file.mimetype?.startsWith("image/")) return file.mimetype;
+  return imageTypesByExt[path.extname(file.location).slice(1).toLowerCase()];
+};
+
+// One resize per thumbnail per process (concurrent requests share it), at most
+// 3 at once per process: decoding a large original takes a lot of memory.
+const resizeJobs = new Map();
+let resizesRunning = 0;
+const resizeQueue = [];
+const withResizeSlot = async (fn) => {
+  if (resizesRunning >= 3) await new Promise((r) => resizeQueue.push(r));
+  resizesRunning++;
+  try {
+    return await fn();
+  } finally {
+    resizesRunning--;
+    resizeQueue.shift()?.();
+  }
+};
+
+// Lock shared by all worker processes on this node. Returns false if another
+// process produced `target` while we waited.
+const lockOrWaitFor = async (lock, target) => {
+  const deadline = Date.now() + 30000;
+  for (;;) {
+    try {
+      await (await fs.promises.open(lock, "wx")).close();
+      return true;
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+    }
+    if (fs.existsSync(target)) return false;
+    const st = await fs.promises.stat(lock).catch(() => null);
+    if (st && Date.now() - st.mtimeMs > 60000)
+      await fs.promises.rm(lock, { force: true }); // left by a crashed worker
+    if (Date.now() > deadline)
+      throw new Error("Timed out waiting for resize lock");
+    await new Promise((r) => setTimeout(r, 100));
+  }
+};
+
+const resizeToCache = async (file, mimetype, width, height, suffix, target) => {
+  if (fs.existsSync(target)) return; // finished while this job was queued
+  await fs.promises.mkdir(path.dirname(target), { recursive: true });
+  const lock = `${target}.lock`;
+  if (!(await lockOrWaitFor(lock, target))) return;
+  const tmp = `${target}.${uuidv4()}`;
+  try {
+    if (fs.existsSync(target)) return;
+    // shared between nodes, same name as the local resize cache
+    const dir = path.posix.dirname(file.location);
+    const sharedKey = `${dir === "." ? "" : `${dir}/`}_resized_${path.posix.basename(file.location)}${suffix}`;
+    const shared = await downloadBuffer(sharedKey).catch(() => null);
+    if (shared?.length) await fs.promises.writeFile(`${tmp}.out`, shared);
+    else {
+      await fs.promises.writeFile(
+        `${tmp}.src`,
+        await downloadBuffer(file.location)
+      );
+      await resizer({
+        fromFileName: `${tmp}.src`,
+        width,
+        height,
+        toFileName: `${tmp}.out`,
+      });
+      const [mime_super, mime_sub] = mimetype.split("/");
+      await uploadBuffer(
+        sharedKey,
+        await fs.promises.readFile(`${tmp}.out`),
+        mimetype,
+        {
+          min_role_read: file.min_role_read,
+          user_id: file.user_id,
+          mime_super,
+          mime_sub,
+        }
+      ).catch((e) =>
+        getState().log(2, `Upload of ${sharedKey} failed: ${e.message || e}`)
+      );
+    }
+    // rename is atomic: other requests never send a half-written file
+    await fs.promises.rename(`${tmp}.out`, target);
+  } finally {
+    await fs.promises.rm(`${tmp}.src`, { force: true });
+    await fs.promises.rm(`${tmp}.out`, { force: true });
+    await fs.promises.rm(lock, { force: true });
+  }
+};
 
 export default {
   /**
@@ -179,6 +288,43 @@ export default {
       download,
       filename: file.filename,
     });
+  },
+
+  /**
+   * Resized copy of an S3 image, cached on this node's disk and shared with
+   * other nodes as <dir>/_resized_<name>_w<W>[_h<H>] in the bucket.
+   *
+   * @param {*} file
+   * @param {number} width
+   * @param {number|null} height
+   * @returns {Promise<{location: string, mimetype: string}|null>} null if the file is not a resizable image
+   */
+  resizeObject: async function (file, width, height) {
+    const mimetype = resizableType(file);
+    if (!mimetype) return null;
+    const suffix = `_w${width}${height ? `_h${height}` : ""}`;
+    const cacheRoot = path.join(
+      db.connectObj.file_store,
+      db.getTenantSchema(),
+      "_resized_s3"
+    );
+    const location = path.join(
+      cacheRoot,
+      path.dirname(file.location),
+      `_resized_${path.basename(file.location)}${suffix}`
+    );
+    if (!location.startsWith(cacheRoot + path.sep)) return null;
+    if (!fs.existsSync(location)) {
+      let job = resizeJobs.get(location);
+      if (!job) {
+        job = withResizeSlot(() =>
+          resizeToCache(file, mimetype, width, height, suffix, location)
+        ).finally(() => resizeJobs.delete(location));
+        resizeJobs.set(location, job);
+      }
+      await job;
+    }
+    return { location, mimetype };
   },
 
   unlinkObject: function (file) {
