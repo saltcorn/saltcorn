@@ -151,6 +151,44 @@ const transposeObjects = (objs: Row[]): Row => {
 // Inline refs as literals, not params, so numeric-looking refs like "19"
 // don't get silently turned into "19.0" on iOS.
 const sqlTextLiteral = (v: any): string => `'${String(v).replace(/'/g, "''")}'`;
+
+/**
+ * Array_agg of a key to an external or provided table collects the keys
+ * (SQL can't join to that table, see process_aggregations). Swap each key for
+ * the referenced row's summary field, skipping keys without a row as the SQL
+ * join would.
+ */
+const mapProvidedArrayAggKeys = async (
+  rows: Row[],
+  aggregations: {
+    [nm: string]: { table: string; field?: string; aggregate: string };
+  }
+): Promise<void> => {
+  for (const [nm, agg] of Object.entries(aggregations)) {
+    if (agg.aggregate.toLowerCase() !== "array_agg" || !agg.field) continue;
+    const aggField = Table.findOne({ name: agg.table })?.getField(agg.field);
+    const summaryField = aggField?.attributes?.summary_field;
+    if (!aggField?.is_fkey || !summaryField) continue;
+    const reftable = Table.findOne({ name: aggField.reftable_name });
+    if (!reftable || (!reftable.external && !reftable.provider_name)) continue;
+    const labels = new Map<string, any>();
+    for (const row of rows) {
+      if (!Array.isArray(row[nm])) continue;
+      const mapped = [];
+      for (const key of row[nm]) {
+        if (key === null || typeof key === "undefined") continue;
+        if (!labels.has(String(key))) {
+          const refRow = await reftable.getRow({ [reftable.pk_name]: key });
+          labels.set(String(key), refRow ? refRow[summaryField] : undefined);
+        }
+        const label = labels.get(String(key));
+        if (typeof label !== "undefined") mapped.push(label);
+      }
+      row[nm] = mapped.length ? mapped : null;
+    }
+  }
+};
+
 // todo support also other date formats https://momentjs.com/docs/
 const dateFormats = [moment.ISO_8601];
 // todo refactor - move to separated data utils module?
@@ -5349,6 +5387,7 @@ ${stats.rejectDetails}`,
           }
         });
       }
+      await mapProvidedArrayAggKeys(calcRow, aggregations || {});
       // lookups (joins to external/provider tables) must run before renaming,
       // which replaces the key value with an object
       for (const k of Object.keys(joinFields || {})) {

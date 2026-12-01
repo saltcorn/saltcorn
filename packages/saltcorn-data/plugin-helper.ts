@@ -2849,6 +2849,69 @@ const readStateStrict = (state: GenObj, fields: Field[]): false | GenObj => {
   });
   return hasErrors ? false : state;
 };
+
+/**
+ * Aggregations over database child rows of an external or provided table's
+ * rows. These rows are not in SQL, so instead of a correlated subquery per row
+ * each aggregation is one grouped query on the child table.
+ * @param rows rows of the external or provided table
+ * @param aggregations as passed to getJoinedRows
+ * @param pk_name primary key of the external or provided table
+ * @returns copies of the rows with the aggregation values added
+ */
+const add_child_aggregations = async (
+  rows: Row[],
+  aggregations: GenObj,
+  pk_name: string
+): Promise<Row[]> => {
+  const pkVals = rows
+    .map((r) => r[pk_name])
+    .filter((v) => v !== null && typeof v !== "undefined");
+  // copy: a provider may return its cached row objects
+  const out = rows.map((r) => ({ ...r }));
+  for (const [nm, agg] of Object.entries<GenObj>(aggregations)) {
+    const { table, ref, field, valueFormula, aggregate, where } = agg;
+    const lcAggregate = (aggregate || "").toLowerCase();
+    // what a database table's subquery gives when there are no child rows
+    const empty = ["count", "countunique"].includes(lcAggregate) ? 0 : null;
+    for (const r of out) r[nm] = empty;
+    const childTable = Table.findOne({ name: table });
+    if (
+      !pkVals.length ||
+      !ref ||
+      agg.through ||
+      agg.subselect ||
+      !childTable ||
+      childTable.external ||
+      childTable.provider_name
+    )
+      continue;
+    const res = await childTable.aggregationQuery(
+      { [nm]: { field, valueFormula, aggregate } },
+      {
+        where: mergeIntoWhere({ ...(where || {}) }, { [ref]: { in: pkVals } }),
+        groupBy: ref,
+      }
+    );
+    const byKey = new Map<string, any>();
+    for (const r of Array.isArray(res) ? res : []) {
+      let v = r[nm];
+      if (
+        lcAggregate === "array_agg" &&
+        db.json_read_returns_string &&
+        typeof v === "string"
+      )
+        v = JSON.parse(v);
+      byKey.set(String(r[ref]), v);
+    }
+    for (const r of out) {
+      const k = String(r[pk_name]);
+      if (byKey.has(k)) r[nm] = byKey.get(k);
+    }
+  }
+  return out;
+};
+
 /**
  * JSON List to external table
  * Hiiden "exttables_min_role_read" can be used to manage min role for external tables
@@ -2980,7 +3043,18 @@ const json_list_to_external_table = (
         return await methods.getJoinedRows(opts);
       }
       const { where, ...rest } = opts;
-      return await getRows(where || {}, rest || {});
+      const rows = await getRows(where || {}, rest || {});
+      if (
+        opts.aggregations &&
+        Object.keys(opts.aggregations).length &&
+        tbl.pk_name
+      )
+        return await add_child_aggregations(
+          rows,
+          opts.aggregations,
+          tbl.pk_name
+        );
+      return rows;
     },
     async getJoinedRow(opts: GenObj = {}) {
       const rows = await this.getJoinedRows(opts);
