@@ -81,7 +81,9 @@ run_tests_mysql:
   depends: run_tests_mysql_db
   delay: 5
   command:
-    - npm install --legacy-peer-deps @saltcorn/mysql-backend
+    # mysql2 3.26.0 won't fetch MySQL's RSA key over non-TLS connections (PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED).
+    # we can remove the pin once mysql-backend supports allowPublicKeyRetrieval
+    - npm install --legacy-peer-deps @saltcorn/mysql-backend mysql2@3.25.0
     - saltcorn run-tests saltcorn-data
     - saltcorn run-tests server
     - saltcorn run-tests saltcorn-admin-models
