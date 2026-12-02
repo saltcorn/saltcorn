@@ -198,6 +198,10 @@ div.wrap-builder-elem label {
   width: 100%;
   min-height: 100%;
 }
+/* keep an empty container droppable; min-height: 100% resolves to 0 here */
+.kontainer > div > .canvas:empty {
+  min-height: 20px;
+}
 
 #builder-main-canvas .builder-columns {
   padding: 4px;
