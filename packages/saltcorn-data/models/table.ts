@@ -5097,6 +5097,27 @@ ${stats.rejectDetails}`,
     }
     this.normalise_fkey_values(opts.where);
 
+    // does a later hop of the join path reach an external or provided table?
+    // Those can't be SQL joins, so the whole path is then looked up row by row
+    const throughReachesProvided = (
+      firstTable: any,
+      through?: string | string[]
+    ): boolean => {
+      let table = firstTable;
+      const throughs = Array.isArray(through)
+        ? through
+        : through
+          ? [through]
+          : [];
+      for (const thr of throughs) {
+        const kfield = table?.getField(thr);
+        if (!kfield?.reftable_name) return false;
+        table = Table.findOne({ name: kfield.reftable_name });
+        if (table?.external || table?.provider_name) return true;
+      }
+      return false;
+    };
+
     for (const [fldnm, { ref, target, through, ontable }] of Object.entries(
       joinFields
     )) {
@@ -5121,7 +5142,10 @@ ${stats.rejectDetails}`,
       const reftable_table = reffield.reftable || Table.findOne(reftable);
       if (
         !opts.ignoreExternal &&
-        (reftable_table?.external || reftable_table?.provider_name)
+        reftable_table &&
+        (reftable_table.external ||
+          reftable_table.provider_name ||
+          (!ontable && throughReachesProvided(reftable_table, through)))
       ) {
         joinFields[fldnm].lookupFunction = async (row: GenObj) => {
           const rpk = reftable_table.pk_name;
