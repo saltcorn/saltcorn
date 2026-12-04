@@ -2568,6 +2568,25 @@ describe("json restore", () => {
   });
 });
 
+describe("json dump", () => {
+  it("keeps multi-byte characters split between copy chunks", async () => {
+    const table = await Table.create("MultiByteDump");
+    await Field.create({ table, name: "txt", type: "String" });
+    // ~600 KB of 3-byte characters: the copy stream arrives in chunks of
+    // about 64 KB, so some chunk boundaries fall inside a character
+    const texts = Array.from(
+      { length: 20 },
+      (_, i) => `${i} ${"–".repeat(10000)}`
+    );
+    for (const txt of texts) await table.insertRow({ txt });
+
+    const dumped = (await table.dump_to_json_buffer()).toString("utf8");
+    expect(dumped.includes("�")).toBe(false);
+    const rows = JSON.parse(dumped);
+    expect(rows.map((r: any) => r.txt).sort()).toEqual([...texts].sort());
+  });
+});
+
 describe("external tables", () => {
   it("should register plugin", async () => {
     getState()!.registerPlugin("mock_plugin", plugin_with_routes());
