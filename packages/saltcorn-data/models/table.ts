@@ -1598,12 +1598,105 @@ class Table implements AbstractTable {
    * @param selopts
    * @returns {Promise<null|*>}
    */
+  /**
+   * A relation filter (inSelectWithLevels, from a view embedded or linked
+   * through a relation) is an SQL subquery along the relation path. SQL can't
+   * run it when an external or provided table is on the path, or is the table
+   * being queried (forProvidedTable). Then look the path up step by step and
+   * replace the filter with the key values it selects. Changes where in place.
+   * @param where filter to resolve
+   * @param forProvidedTable the filter is for an external or provided table:
+   *   always resolve, and give one value as a plain value, which every provider
+   *   understands
+   * @returns true if a resolved filter selects nothing, so there are no rows
+   */
+  static async resolveRelationFilters(
+    where: Where | undefined,
+    forProvidedTable: boolean = false
+  ): Promise<boolean> {
+    if (!where) return false;
+    const isProvided = (t: any) => !!(t?.external || t?.provider_name);
+    // rows of table where col is one of values
+    const rowsWhereIn = async (table: any, col: string, values: any[]) => {
+      const distinct = [
+        ...new Set(values.filter((v) => v !== null && v !== undefined)),
+      ];
+      if (!distinct.length || !table) return [];
+      if (!isProvided(table))
+        return await table.getRows({ [col]: { in: distinct } });
+      const rows = [];
+      for (const v of distinct)
+        rows.push(...(await table.getRows({ [col]: v })));
+      return rows;
+    };
+    // the values the subquery selects, as in db-common's inSelectWithLevels
+    const levelValues = async (levels: any[], levelWhere: Where) => {
+      const pkOf = (level: any) => level.pk_name || "id";
+      const first = Table.findOne({ name: levels[0].table });
+      let rows: Row[] = first ? await first.getRows(levelWhere) : [];
+      if (levels.length === 1) return rows.map((r: Row) => r[pkOf(levels[0])]);
+      for (let i = 1; i < levels.length; i++) {
+        const { table, fkey, inboundKey, ref_name } = levels[i];
+        const isLast = i === levels.length - 1;
+        if (fkey && isLast) return rows.map((r: Row) => r[fkey]);
+        const levelTable = Table.findOne({ name: table });
+        rows = fkey
+          ? await rowsWhereIn(
+              levelTable,
+              pkOf(levels[i]),
+              rows.map((r: Row) => r[fkey])
+            )
+          : await rowsWhereIn(
+              levelTable,
+              inboundKey,
+              rows.map((r: Row) => r[ref_name || "id"])
+            );
+        if (isLast) return rows.map((r: Row) => r[pkOf(levels[i])]);
+      }
+      return [];
+    };
+    let noRows = false;
+    for (const [k, v] of Object.entries(where)) {
+      const conds = Array.isArray(v) ? v : [v];
+      if (!conds.some((c: any) => c?.inSelectWithLevels)) continue;
+      const resolved = [];
+      for (const cond of conds) {
+        const sel = cond?.inSelectWithLevels;
+        if (
+          !sel ||
+          !(
+            forProvidedTable ||
+            sel.joinLevels.some((l: any) =>
+              isProvided(Table.findOne({ name: l.table }))
+            )
+          )
+        ) {
+          resolved.push(cond);
+          continue;
+        }
+        const values = [
+          ...new Set(await levelValues(sel.joinLevels, sel.where)),
+        ];
+        if (!values.length) noRows = true;
+        resolved.push(
+          forProvidedTable && values.length === 1 ? values[0] : { in: values }
+        );
+      }
+      where[k] =
+        Array.isArray(v) && !(forProvidedTable && resolved.length === 1)
+          ? resolved
+          : resolved[0];
+    }
+    return noRows;
+  }
+
   async getRow(
     where: Where = {},
     selopts: SelectOptions & ForUserRequest = {}
   ): Promise<Row | null> {
     // covers explicit null too, not just undefined (mobile API can send null)
     where = where || {};
+    await Table.resolveRelationFilters(where);
     const fields = this.fields;
     const { forUser, forPublic, ...selopts1 } = selopts;
     const use_forUser =
@@ -1702,6 +1795,7 @@ class Table implements AbstractTable {
   ): Promise<Row[]> {
     // covers explicit null too, not just undefined (mobile API can send null)
     where = where || {};
+    await Table.resolveRelationFilters(where);
     const fields = this.fields;
     if (!this.fields) return [];
     const { forUser, forPublic, ...selopts1 } = selopts;
@@ -1837,6 +1931,7 @@ class Table implements AbstractTable {
   ): Promise<number> {
     const use_forUser =
       (this.constructor as typeof Table).fixed_user || opts?.forUser;
+    await Table.resolveRelationFilters(where);
     if (where) this.normalise_fkey_values(where);
     return this.withRlsUser(use_forUser, async () =>
       db.count(this.name, where, opts)
@@ -5378,6 +5473,7 @@ ${stats.rejectDetails}`,
   async getJoinedRows(
     opts: JoinOptions & ForUserRequest & { ignoreExternal?: boolean } = {}
   ): Promise<Array<Row>> {
+    await Table.resolveRelationFilters(opts.where);
     const fields = this.fields;
     const { forUser, forPublic, ...selopts1 } = opts;
     const use_forUser =

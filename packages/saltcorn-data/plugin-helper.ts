@@ -2929,6 +2929,8 @@ const json_list_to_external_table = (
     f.constructor.name === Object.name ? new Field(f) : (f as Field)
   );
   const getRows = async (where: Where = {}, selopts: GenObj = {}) => {
+    // a relation filter is an SQL subquery: give the provider key values
+    if (await Table.resolveRelationFilters(where, true)) return [];
     const { forUser, forPublic, ...selopts1 } = selopts;
     const role = forUser ? forUser.role_id : forPublic ? 100 : null;
 
@@ -3079,6 +3081,7 @@ const json_list_to_external_table = (
           .join("&")}${moreQuery ? `&${moreQuery}` : ""}`;
     },
     async countRows(where: Where, opts: GenObj) {
+      if (await Table.resolveRelationFilters(where, true)) return 0;
       if (methods?.countRows) {
         return await methods.countRows(where, opts);
       }
