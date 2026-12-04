@@ -95,6 +95,9 @@ export const process_aggregations = (
       }
       const aggTable = Table.findOne({ name: table });
       const aggField = aggTable?.fields?.find((f: Field) => f.name === field);
+      const aggRefTable = aggField?.is_fkey
+        ? Table.findOne({ name: aggField.reftable_name })
+        : null;
       const ownField = through ? sqlsanitize(through) : this_table.pk_name;
       const agg_and_field = getAggAndField(
         aggregate,
@@ -107,7 +110,12 @@ export const process_aggregations = (
         aggField?.is_fkey &&
         aggField.attributes.summary_field &&
         aggregate.toLowerCase() === "array_agg" &&
-        field
+        field &&
+        // an external or provided table can't be joined in SQL: the plain
+        // array_agg of keys below is mapped to the summary field in
+        // Table.getJoinedRows
+        !aggRefTable?.external &&
+        !aggRefTable?.provider_name
       ) {
         let whereClause = ref
           ? `aggto."${sqlsanitize(ref)}"=a."${ownField}"`
