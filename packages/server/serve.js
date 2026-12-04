@@ -192,7 +192,8 @@ const ensureNotificationSubscriptions = async () => {
 
 const getMultiNodeListener = (client) => {
   return async () => {
-    await client.query(`LISTEN ${db.getTenantSchema()}_events`);
+    // one channel for all tenants; the tenant is in the payload
+    await client.query(`LISTEN saltcorn_events`);
     client.on("notification", (msg) => {
       if (msg.processId === client.processID)
         return; // check self echo via connection pid
@@ -278,7 +279,7 @@ const initMaster = async (
       () => Plugin.loadAllPlugins(true),
       disableMigrate,
       tenants,
-      db.connectObj.multi_node ? getMultiNodeListener : null
+      null // the saltcorn_events listener set up above covers all tenants
     );
   }
   if (useClusterAdaptor) setupPrimary();
@@ -602,11 +603,13 @@ async ({
         msg.node_handle_msg ||
         (msg.refresh && msg.refresh !== "ephemeral_config")
       ) {
-        const payload = escapeSingleQuotes(JSON.stringify(msg));
+        const payload = escapeSingleQuotes(
+          JSON.stringify({ ...msg, tenant: db.getTenantSchema() })
+        );
         const payloadBytes = Buffer.byteLength(payload, "utf8");
         if (payloadBytes < 8000) {
           await multiNodeClient.query(
-            `NOTIFY ${db.getTenantSchema()}_events, '${payload}'`
+            `NOTIFY saltcorn_events, '${payload}'`
           );
         } else {
           getState().log(
