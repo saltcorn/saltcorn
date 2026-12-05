@@ -22,7 +22,7 @@ class WorkflowTrace {
   elapsed: number;
   user_id?: number;
   error?: string;
-  status: "Pending" | "Running" | "Finished" | "Waiting" | "Error";
+  status: "Pending" | "Running" | "Finished" | "Waiting" | "Error" | "Stopped";
 
   /**
    * WorkflowTrace constructor

@@ -51,6 +51,7 @@ import {
   localeDateTime,
   renderWorkflow,
   post_delete_btn,
+  post_btn,
 } from "@saltcorn/markup";
 import Form from "@saltcorn/data/models/form";
 import {
@@ -2376,6 +2377,100 @@ router.post(
   })
 );
 
+// The button in the workflow runs list for what can be done to a run next
+const runControlButton = (run: WorkflowRun, req: Req): string => {
+  const btn = (path: string, label: string, btnClass: string) =>
+    post_btn(`/actions/${path}/${run.id}`, req.__(label), req.csrfToken(), {
+      small: true,
+      ajax: true,
+      reload_on_done: true,
+      btnClass,
+      formClass: "d-inline",
+      // don't let the row's click handler open the run page
+      onClick: "event.stopPropagation()",
+      req,
+    });
+  switch (run.status) {
+    case "Running":
+      return run.stop_requested
+        ? ""
+        : btn("stop-run", "Stop", "btn-outline-danger");
+    case "Pending":
+    case "Waiting":
+      return btn("stop-run", "Stop", "btn-outline-danger");
+    case "Stopped":
+      return btn("restart-run", "Restart", "btn-outline-primary");
+    case "Finished":
+      return btn("rerun-run", "Rerun", "btn-outline-primary");
+    case "Error":
+      return btn("resume-run", "Resume", "btn-outline-primary");
+    default:
+      return "";
+  }
+};
+
+// Carry on with a run in the background, as the user who started it
+const runInBackground = async (run: WorkflowRun, req: Req) => {
+  const trigger = await Trigger.findOne({ id: run.trigger_id });
+  const user =
+    (run.started_by && (await User.findOne({ id: run.started_by }))) ||
+    req.user;
+  run
+    .run({ user, trace: trigger?.configuration?.save_traces })
+    .catch((e: any) => console.error(`Error in workflow run ${run.id}`, e));
+};
+
+// POST /actions/<path>/:id from a button in the runs list. act() changes the
+// run and returns the message to show once the list reloads.
+const runControlRoute = (
+  path: string,
+  act: (run: WorkflowRun, req: Req) => Promise<string>
+) =>
+  router.post(
+    `/${path}/:id`,
+    isAdminOrHasConfigMinRole("min_role_edit_triggers"),
+    error_catcher(async (req: Req, res: Res) => {
+      const run = await WorkflowRun.findOne({ id: +req.params.id });
+      if (!run) {
+        res.status(404).json({ error: req.__("Workflow run not found") });
+        return;
+      }
+      try {
+        req.flash("success", await act(run, req));
+        res.json({ success: "ok" });
+      } catch (e: any) {
+        res.status(400).json({ error: e.message || e });
+      }
+    })
+  );
+
+runControlRoute("stop-run", async (run, req) => {
+  await run.stop();
+  return run.status === "Stopped"
+    ? req.__("Workflow run stopped")
+    : req.__("Workflow run will stop when its current step is complete");
+});
+
+runControlRoute("restart-run", async (run, req) => {
+  await run.prepareRestart();
+  await runInBackground(run, req);
+  return req.__("Workflow run restarted");
+});
+
+runControlRoute("resume-run", async (run, req) => {
+  await run.prepareResume();
+  await runInBackground(run, req);
+  return req.__("Workflow run resumed");
+});
+
+runControlRoute("rerun-run", async (run, req) => {
+  if (run.status !== "Finished")
+    throw new Error(req.__("Only a finished workflow run can be rerun"));
+  const newRun = await run.clone();
+  await runInBackground(newRun, req);
+  return req.__("Workflow run started again");
+});
+
 router.get(
   "/runs",
   isAdminOrHasConfigMinRole("min_role_edit_triggers"),
@@ -2412,7 +2507,13 @@ router.get(
           label: req.__("Updated"),
           key: (run: any) => localeDateTime(run.status_updated_at),
         },
-        { label: req.__("Status"), key: "status" },
+        {
+          label: req.__("Status"),
+          key: (run: WorkflowRun) =>
+            run.status === "Running" && run.stop_requested
+              ? req.__("Stopping")
+              : run.status,
+        },
         {
           label: "",
           key: (run: any) => {
@@ -2433,6 +2534,10 @@ router.get(
                 return "";
             }
           },
+        },
+        {
+          label: "",
+          key: (run: WorkflowRun) => runControlButton(run, req),
         },
       ],
       runs,
