@@ -2409,6 +2409,59 @@ const runControlButton = (run: WorkflowRun, req: Req): string => {
   }
 };
 
+const isActiveRun = (run: WorkflowRun) =>
+  run.status === "Running" || run.status === "Pending";
+
+/**
+ * Keep parts of a runs page up to date. While the element with id ids[0] has
+ * data-active="true", fetch this page with ?fragment=1 every few seconds
+ * and swap in the elements with these ids. Collapsed sections that were open
+ * stay open.
+ */
+const liveRefreshScript = (ids: string[]): string =>
+  script(
+    domReady(`
+(function () {
+  const ids = ${JSON.stringify(ids)};
+  const url = new URL(location.href);
+  url.searchParams.set("fragment", "1");
+  const isActive = () =>
+    document.getElementById(ids[0])?.dataset.active === "true";
+  const refresh = async () => {
+    const res = await fetch(url);
+    // an error page (e.g. the run was deleted) or not the fragment (e.g.
+    // logged out): stop. A failed fetch (server restarting) tries again.
+    if (!res.ok) return false;
+    const doc = new DOMParser().parseFromString(await res.text(), "text/html");
+    if (!doc.getElementById(ids[0])) return false;
+    for (const id of ids) {
+      const old = document.getElementById(id);
+      const fresh = doc.getElementById(id);
+      if (!old || !fresh) continue;
+      old.querySelectorAll(".collapse.show[id]").forEach((open) => {
+        fresh.querySelector("#" + CSS.escape(open.id))?.classList.add("show");
+        fresh
+          .querySelectorAll('[data-bs-target="#' + open.id + '"]')
+          .forEach((btn) => {
+            btn.classList.remove("collapsed");
+            btn.setAttribute("aria-expanded", "true");
+          });
+      });
+      old.replaceWith(fresh);
+    }
+    return true;
+  };
+  const tick = async () => {
+    if (!isActive()) return;
+    let keepGoing = true;
+    if (!document.hidden)
+      keepGoing = await refresh().catch(() => true);
+    if (keepGoing) setTimeout(tick, 3000);
+  };
+  setTimeout(tick, 3000);
+})();`)
+  );
+
 // Carry on with a run in the background, as the user who started it
 const runInBackground = async (run: WorkflowRun, req: Req) => {
   const trigger = await Trigger.findOne({ id: run.trigger_id });
@@ -2550,6 +2603,17 @@ router.get(
         },
       }
     );
+    const runsList = div(
+      {
+        id: "wf-runs-list",
+        "data-active": String(runs.some(isActiveRun)),
+      },
+      wfTable
+    );
+    if (req.query.fragment) {
+      res.send(runsList);
+      return;
+    }
     const title = trName
       ? req.__(
           `Workflow runs: %s`,
@@ -2565,7 +2629,7 @@ router.get(
         type: "card",
         titleAjaxIndicator: true,
         title,
-        contents: wfTable,
+        contents: runsList + liveRefreshScript(["wf-runs-list"]),
       },
     });
   })
@@ -2641,6 +2705,50 @@ router.get(
       )
     );
 
+    const active = isActiveRun(run);
+    const runDetails = div(
+      { id: "wf-run-details", "data-active": String(active) },
+      table(
+        { class: "table table-condensed w-unset" },
+        tbody(
+          tr(th("Run ID"), td(run.id)),
+          trigger &&
+            tr(
+              th("Trigger"),
+              td(a({ href: `/actions/configure/${trigger.id}` }, trigger.name))
+            ),
+          tr(th("Started at"), td(localeDateTime(run.started_at))),
+          tr(th("Started by user"), td(run.started_by)),
+          tr(
+            th("Status"),
+            td(
+              run.status === "Running" && run.stop_requested
+                ? req.__("Stopping")
+                : run.status
+            )
+          ),
+          run.status === "Waiting"
+            ? tr(th("Waiting for"), td(JSON.stringify(run.wait_info)))
+            : null,
+          run.status === "Error"
+            ? tr(th("Error message"), td(run.error))
+            : null,
+          tr(
+            th("Context"),
+            td(pre(text(escapeHtml(JSON.stringify(run.context, null, 2)))))
+          )
+        )
+      )
+    );
+    const runTraces = div({ id: "wf-run-traces" }, traces_accordion_items);
+    if (req.query.fragment) {
+      res.send(runDetails + runTraces);
+      return;
+    }
+    // while the run is going, show the traces card so new traces can appear
+    const showTraces =
+      traces.length > 0 || (active && !!trigger?.configuration?.save_traces);
+
     send_events_page({
       res,
       req,
@@ -2654,46 +2762,16 @@ router.get(
             titleAjaxIndicator: true,
             title: req.__("Workflow run"),
             contents:
-              table(
-                { class: "table table-condensed w-unset" },
-                tbody(
-                  tr(th("Run ID"), td(run.id)),
-                  trigger &&
-                    tr(
-                      th("Trigger"),
-                      td(
-                        a(
-                          { href: `/actions/configure/${trigger.id}` },
-                          trigger.name
-                        )
-                      )
-                    ),
-                  tr(th("Started at"), td(localeDateTime(run.started_at))),
-                  tr(th("Started by user"), td(run.started_by)),
-                  tr(th("Status"), td(run.status)),
-                  run.status === "Waiting"
-                    ? tr(th("Waiting for"), td(JSON.stringify(run.wait_info)))
-                    : null,
-                  run.status === "Error"
-                    ? tr(th("Error message"), td(run.error))
-                    : null,
-                  tr(
-                    th("Context"),
-                    td(
-                      pre(
-                        text(escapeHtml(JSON.stringify(run.context, null, 2)))
-                      )
-                    )
-                  )
-                )
-              ) + post_delete_btn("/actions/delete-run/" + run.id, req),
+              runDetails +
+              post_delete_btn("/actions/delete-run/" + run.id, req) +
+              liveRefreshScript(["wf-run-details", "wf-run-traces"]),
           },
-          ...(traces.length
+          ...(showTraces
             ? [
                 {
                   type: "card",
                   title: req.__("Step traces"),
-                  contents: traces_accordion_items,
+                  contents: runTraces,
                 },
               ]
             : []),
