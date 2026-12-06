@@ -327,6 +327,32 @@ const run_code = async ({
   }
 };
 
+/**
+ * send_email: view rendering options for the locale setting, which is
+ * a locale code or a configured language name
+ */
+const emailLocaleOpts = (
+  locale: string | undefined,
+  row: Row | null,
+  user: any
+): GenObj => {
+  const opts: GenObj = {};
+  if (locale) {
+    opts.locale = interpolate(locale, row, user, "send_email locale");
+    const cfgLangs = getState()!.getConfig("localizer_languages");
+    if (
+      Object.values(cfgLangs || {})
+        .map((r: any) => r.name)
+        .includes(opts.locale)
+    ) {
+      opts.locale = (
+        Object.values(cfgLangs).find((r: any) => r.name) as any
+      ).locale;
+    }
+  }
+  return opts;
+};
+
 export default {
   /**
    * @namespace
@@ -867,6 +893,7 @@ export default {
     description: "Send an email, based on a chosen view for this table",
     configFields: async ({ table, mode }: { table?: Table; mode?: string }) => {
       if (mode === "workflow") {
+        const all_view_opts = (await View.find()).map((v) => v.name);
         return [
           {
             name: "to_email",
@@ -898,18 +925,48 @@ export default {
             required: true,
           },
           {
+            name: "body_type",
+            label: "Body type",
+            type: "String",
+            required: true,
+            attributes: {
+              options: ["Text", "View"],
+            },
+          },
+          {
             name: "body",
             label: "Body",
             type: "String",
             fieldview: "textarea",
             required: true,
+            showIf: { body_type: "Text" },
+          },
+          {
+            name: "viewname",
+            label: "View to send",
+            sublabel: "The view is rendered with the view state below",
+            input_type: "select",
+            required: true,
+            options: all_view_opts,
+            showIf: { body_type: "View" },
+          },
+          {
+            name: "view_state",
+            label: "View state",
+            sublabel:
+              "JavaScript object expression for the view state. Example <code>{id: order_id}</code>. " +
+              "Leave blank to use the primary key of the view's table from the context",
+            type: "String",
+            class: "validate-expression",
+            showIf: { body_type: "View" },
           },
           {
             name: "locale",
             label: "Locale",
             sublabel:
-              "Language override. Two-letter code (<code>en</code>, <code>fr</code> etc) or language name. <code>{{ }}</code> interpolations usable",
+              "Language override for the view. Two-letter code (<code>en</code>, <code>fr</code> etc) or language name. <code>{{ }}</code> interpolations usable",
             type: "String",
+            showIf: { body_type: "View" },
           },
           /*    {
             name: "attachment_paths",
@@ -1107,6 +1164,7 @@ export default {
         confirm_field,
         body,
         locale,
+        view_state,
       },
       user,
       mode,
@@ -1130,6 +1188,7 @@ export default {
         confirm_field?: string;
         body?: string;
         locale?: string;
+        view_state?: string;
       };
       user: User;
       mode: string;
@@ -1137,13 +1196,41 @@ export default {
       const from = getState()!.getConfig("email_from");
 
       if (mode === "workflow") {
+        let html: string;
+        if (body_type === "View") {
+          const view = View.findOne({ name: viewname });
+          if (!view) throw new Error(`send_email: view ${viewname} not found`);
+          let state: GenObj = {};
+          if (view_state)
+            state = eval_expression(
+              view_state,
+              row,
+              user,
+              "send_email view state"
+            );
+          else if (view.table_id) {
+            // no state given: the context row of the view's table
+            const viewTable = Table.findOne({ id: view.table_id });
+            const pk = viewTable?.pk_name || "id";
+            if (row[pk] === undefined || row[pk] === null)
+              throw new Error(
+                `send_email: no view state set and the context has no ${pk} value for view ${viewname}`
+              );
+            state = { [pk]: row[pk] };
+          }
+          html = await viewToEmailHtml(
+            view,
+            state,
+            emailLocaleOpts(locale, row, user)
+          );
+        } else html = interpolate(body, row, user, "send_email html body");
         const email = {
           from,
           to: interpolate(to_email, row, user, "send_email to address"),
           cc: interpolate(cc_email, row, user, "send_email cc address"),
           bcc: interpolate(bcc_email, row, user, "send_email bcc address"),
           subject: interpolate(subject, row, user, "send_email subject"),
-          html: interpolate(body, row, user, "send_email html body"),
+          html,
 
           //          attachments,
         };
@@ -1225,27 +1312,13 @@ export default {
         const html = mjml2html(mjml, { minify: true });
         setBody.html = html.html;
       } else {
-        const opts: GenObj = {};
-        if (locale) {
-          opts.locale = interpolate(locale, useRow, user, "send_email locale");
-          const cfgLangs = getState()!.getConfig("localizer_languages");
-          if (
-            Object.values(cfgLangs || {})
-              .map((r: any) => r.name)
-              .includes(opts.locale)
-          ) {
-            opts.locale = (
-              Object.values(cfgLangs).find((r: any) => r.name) as any
-            ).locale;
-          }
-        }
         const view = await View.findOne({ name: viewname });
         setBody.html = await viewToEmailHtml(
           view!,
           {
             [table.pk_name]: row[table.pk_name],
           },
-          opts
+          emailLocaleOpts(locale, useRow, user)
         );
       }
       // if user not supplied, default to admin rights in line with convention for insertRow/updateRow
