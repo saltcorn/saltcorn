@@ -6,6 +6,7 @@ import Table from "../models/table.js";
 import User from "../models/user.js";
 import nodemailer from "nodemailer";
 import * as mocks from "./mocks.js";
+import baseactions from "../base-plugin/actions.js";
 import { getState } from "../db/state.js";
 import db from "../db/index.js";
 import resetSchemaMod from "../db/reset_schema.js";
@@ -265,3 +266,90 @@ const mkView = async ({ name, ...rest }: any) => {
     min_role: 100,
   });
 };
+
+describe("send_email action in a workflow step", () => {
+  let sentEmail: any;
+  beforeAll(() => {
+    // @ts-ignore
+    nodemailer.createTransport.mockReturnValue({
+      sendMail: (email: any) => {
+        sentEmail = email;
+        return { accepted: [email.to] };
+      },
+    });
+  });
+  const runInWorkflow = (configuration: any, context: any) => {
+    sentEmail = undefined;
+    return baseactions.send_email.run({
+      configuration,
+      row: context,
+      user: { id: 1, role_id: 1 },
+      mode: "workflow",
+    } as any);
+  };
+
+  it("offers a view to send", async () => {
+    const fields: any[] = await baseactions.send_email.configFields({
+      mode: "workflow",
+    });
+    const viewField = fields.find((f) => f.name === "viewname");
+    expect(viewField?.label).toBe("View to send");
+    expect(viewField?.options).toContain("authorshow");
+  });
+  it("sends a view rendered with the view state", async () => {
+    const res = await runInWorkflow(
+      {
+        to_email: "{{ reader }}",
+        subject: "Book {{ book_id }}",
+        body_type: "View",
+        viewname: "authorshow",
+        view_state: "{id: book_id}",
+        confirm_field: "was_sent",
+      },
+      { book_id: 2, reader: "reader@example.com" }
+    );
+    expect(sentEmail?.to).toBe("reader@example.com");
+    expect(sentEmail?.subject).toBe("Book 2");
+    expect(sentEmail?.html).toContain("Leo Tolstoy");
+    expect(sentEmail?.html).not.toContain("Herman Melville");
+    expect(res).toEqual({ was_sent: true });
+  });
+  it("uses the primary key in the context when no view state is set", async () => {
+    await runInWorkflow(
+      {
+        to_email: "reader@example.com",
+        subject: "Book",
+        body_type: "View",
+        viewname: "authorshow",
+      },
+      { id: 1, author: "Herman Melville" }
+    );
+    expect(sentEmail?.html).toContain("Herman Melville");
+  });
+  it("does not send when there is no view state and no primary key", async () => {
+    await expect(
+      (async () =>
+        await runInWorkflow(
+          {
+            to_email: "reader@example.com",
+            subject: "Book",
+            body_type: "View",
+            viewname: "authorshow",
+          },
+          { book_id: 1 }
+        ))()
+    ).rejects.toThrow();
+    expect(sentEmail).toBe(undefined);
+  });
+  it("sends a text body for steps saved without a body type", async () => {
+    await runInWorkflow(
+      {
+        to_email: "reader@example.com",
+        subject: "Hi",
+        body: "Hello {{ name }}",
+      },
+      { name: "Ann" }
+    );
+    expect(sentEmail?.html).toBe("Hello Ann");
+  });
+});
