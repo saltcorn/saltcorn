@@ -93,6 +93,13 @@ import {
 import { TriggerCfg } from "@saltcorn/types/model-abstracts/abstract_trigger";
 import { SelectOptions } from "@saltcorn/db-common";
 
+/**
+ * JSON for an inline <script>: "<" is escaped so data containing
+ * "</script>" or "<!--" cannot end the script element early
+ */
+const scriptJSON = (value: any) =>
+  JSON.stringify(value).replace(/</g, "\\u003c");
+
 const serializeWorkflowStep = (s: any, opts: any = {}) => ({
   id: s.id,
   name: s.name,
@@ -1880,6 +1887,9 @@ router.get(
       ))!;
     }
 
+    // dynamic updates for this user (e.g. emit_to_client) are copied here:
+    // no page is subscribed to them while the browser loads the test run
+    req.capturedDynamicUpdates = [];
     const runres = await db.withTransaction(
       async () => {
         return await trigger.runWithoutRow({
@@ -1898,6 +1908,19 @@ router.get(
         fakeConsole.error(e.message);
       }
     );
+    const directives = [
+      ...req.capturedDynamicUpdates,
+      ...(runres ? [returnDirectivesOnly(runres)] : []),
+    ];
+    const directivesScript = directives.length
+      ? script(
+          domReady(
+            `(async () => { for (const d of ${scriptJSON(
+              directives
+            )}) await common_done(d); })()`
+          )
+        )
+      : "";
 
     if (output.length === 0) {
       req.flash(
@@ -1905,14 +1928,7 @@ router.get(
         req.__(
           "Action %s run successfully with no console output",
           trigger.action
-        ) +
-          (runres
-            ? script(
-                domReady(
-                  `common_done(${JSON.stringify(returnDirectivesOnly(runres))})`
-                )
-              )
-            : "")
+        ) + directivesScript
       );
       if (trigger.action === "Workflow")
         res.redirect(
@@ -1938,13 +1954,7 @@ router.get(
           title: req.__("Test run output") + " - " + trigger.name,
           contents: div(
             div({ class: "testrunoutput" }, output),
-            runres
-              ? script(
-                  domReady(
-                    `common_done(${JSON.stringify(returnDirectivesOnly(runres))})`
-                  )
-                )
-              : "",
+            directivesScript,
             a(
               {
                 href:
