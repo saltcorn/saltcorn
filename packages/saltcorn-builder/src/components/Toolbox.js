@@ -338,7 +338,8 @@ const ContainerElem = ({ connectors }) => {
       title={t("Container")}
       label="Contain"
     >
-      <Element canvas is={Container}></Element>
+      {/* not a canvas: children belong in its inner container-canvas */}
+      <Element is={Container}></Element>
     </WrapElem>
   );
 };
