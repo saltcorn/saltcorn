@@ -4,6 +4,9 @@ import { afterAll, describe, it, expect, beforeAll, jest } from "@saltcorn/db-co
 import View from "../models/view.js";
 import Table from "../models/table.js";
 import User from "../models/user.js";
+import Trigger from "../models/trigger.js";
+import WorkflowRun from "../models/workflow_run.js";
+import WorkflowStep from "../models/workflow_step.js";
 import nodemailer from "nodemailer";
 import * as mocks from "./mocks.js";
 import { getState } from "../db/state.js";
@@ -146,6 +149,58 @@ describe("send_verification_email", () => {
     </style>
     <![endif]--><link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/5.15.3/css/all.min.css" rel="stylesheet"></head><body style="word-spacing:normal"> <div lang="und" dir="auto"> <!--[if mso | IE]><table align="center" border="0" cellpadding="0" cellspacing="0" class="" role="presentation" style="width:600px;" width="600" ><tr><td style="line-height:0px;font-size:0px;mso-line-height-rule:exactly;"><![endif]--> <div style="margin:0 auto;max-width:600px"> <table align="center" border="0" cellpadding="0" cellspacing="0" role="presentation" style="width:100%"> <tbody> <tr> <td style="direction:ltr;font-size:0;padding:0;text-align:center"> <!--[if mso | IE]><table role="presentation" border="0" cellpadding="0" cellspacing="0"><tr><![endif]--> <div style="font-size:16px;text-align:left!important"><table width="100%" style="margin-bottom:1.5rem"><tr><td width="17%">Email</td><td width="83%">admin@foo.com</td></tr></table><table width="100%" style="margin-bottom:1.5rem"><tr><td width="17%">Click to verify</td><td width="83%">/auth/verify?token=newsecrettoken&amp;email=admin%40foo.com</td></tr></table></div> <!--[if mso | IE]></tr></table><![endif]--> </td> </tr> </tbody> </table> </div> <!--[if mso | IE]></td></tr></table><![endif]--> </div> </body></html>`)
     );*/
+  });
+});
+
+describe("saved send_email action called from a workflow step", () => {
+  it("sends the view to the fixed address", async () => {
+    let sentEmail: any;
+    // @ts-ignore
+    nodemailer.createTransport.mockReturnValue({
+      sendMail: (email: any) => {
+        sentEmail = email;
+        return { accepted: [email.to] };
+      },
+    });
+    const books = Table.findOne({ name: "books" });
+    assertIsSet(books);
+    await Trigger.create({
+      action: "send_email",
+      table_id: books.id,
+      name: "EmailBook",
+      when_trigger: "Never",
+      configuration: {
+        body_type: "View",
+        viewname: "authorshow",
+        to_email: "Fixed",
+        to_email_fixed: "reader@example.com",
+        subject: "Your book",
+      },
+    });
+    const wf = await Trigger.create({
+      action: "Workflow",
+      when_trigger: "Never",
+      name: "wf_email_book",
+    });
+    await WorkflowStep.create({
+      trigger_id: wf.id!,
+      name: "send_step",
+      next_step: "",
+      action_name: "EmailBook",
+      initial_step: true,
+      configuration: {},
+    });
+    const user = await User.findOne({ id: 1 });
+    assertIsSet(user);
+    const wfrun = await WorkflowRun.create({
+      trigger_id: wf.id!,
+      context: { id: 2 },
+    });
+    await wfrun.run({ user });
+    expect(wfrun.status).toBe("Finished");
+    expect(sentEmail?.to).toBe("reader@example.com");
+    expect(sentEmail?.subject).toBe("Your book");
+    expect(sentEmail?.html).toContain("Leo Tolstoy");
   });
 });
 

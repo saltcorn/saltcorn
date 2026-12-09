@@ -292,10 +292,12 @@ class WorkflowStep {
       state_action = getState()!.actions[trigger.action];
       if (!state_action)
         throw new Error(`Action or trigger not found: ${this.action_name}`);
+      // no workflow mode: the saved action was configured for a table,
+      // as when it runs from an event or a multi-step action
       const runargs: any = {
         configuration: trigger.configuration,
         user,
-        mode: "workflow",
+        // mode: "workflow",
       };
       if (this.configuration.row_expr) {
         runargs.row = eval_expression(
