@@ -1235,7 +1235,9 @@ export default {
               .includes(opts.locale)
           ) {
             opts.locale = (
-              Object.values(cfgLangs).find((r: any) => r.name) as any
+              Object.values(cfgLangs).find(
+                (r: any) => r.name === opts.locale
+              ) as any
             ).locale;
           }
         }
