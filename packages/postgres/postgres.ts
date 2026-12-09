@@ -1040,6 +1040,22 @@ export const addColumnWithDefault = async (params: {
       $$ LANGUAGE plpgsql;`);
   await query(`SELECT add_field_${cn}($1)`, [defaultValue]);
 };
+export const setColumnDefault = async (params: {
+  qTable: string;
+  colName: string;
+  bareType: string;
+  defaultValue: any;
+}): Promise<void> => {
+  const { qTable, colName, bareType, defaultValue } = params;
+  const cn = sqlsanitize(colName);
+  await query(`DROP FUNCTION IF EXISTS set_field_default_${cn};
+      CREATE FUNCTION set_field_default_${cn}(thedef ${bareType}) RETURNS void AS $$
+      BEGIN
+      EXECUTE format('alter table ${qTable} alter column "${cn}" set default %L', thedef);
+      END;
+      $$ LANGUAGE plpgsql;`);
+  await query(`SELECT set_field_default_${cn}($1)`, [defaultValue]);
+};
 export const isDuplicateForeignKeyError = (_e: any): boolean => false;
 
 // misc dialect-specific SQL / behaviour (see DbExportsType)
