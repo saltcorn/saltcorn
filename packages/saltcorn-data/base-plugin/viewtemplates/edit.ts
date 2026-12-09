@@ -2419,6 +2419,8 @@ export default {
 
       table!.fields.forEach((f: any) => {
         if (!f?.validate) return;
+        // file inputs aren't sent in the form body; keep the stored value
+        if (f.type === "File" && typeof body[f.name] === "undefined") return;
         const valres = f.validate(body);
         if ("success" in valres) row[f.name] = valres.success;
       });
