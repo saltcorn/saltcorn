@@ -619,7 +619,98 @@ export type AuthenticationMethod = {
   parameters?: GenObj;
   strategy: any;
 };
-/** An external data source pluggable in as a virtual table. */
+/**
+ * An external data source pluggable in as a virtual table. A plugin registers
+ * providers under `table_providers`; an admin then creates a table that uses
+ * one and fills in its configuration.
+ *
+ * `get_table` returns the methods Saltcorn calls on the table. Only `getRows`
+ * is required, which gives a read-only table. Add the optional methods to make
+ * the table writable:
+ *
+ * * `getRows(where, selopts)` returns an array of rows. Saltcorn filters,
+ *   sorts and paginates the result itself unless you return
+ *   `disableFiltering: true`, so a provider can ignore `where` and return
+ *   everything.
+ * * `countRows(where, opts)` returns a number. Optional; defaults to the
+ *   length of `getRows`.
+ * * `insertRow(row, user)` creates a row and returns its primary key value.
+ * * `updateRow(row, id, user)` updates the row with primary key `id`.
+ * * `deleteRows(where, user)` deletes the rows that match `where`.
+ *
+ * If `insertRow` or `updateRow` throws, or `updateRow` returns a string, the
+ * message is shown to the user as the error. This is where to handle a remote
+ * server that fails or does not answer in time. The table needs a field with
+ * `primary_key: true` for updates and deletes to find a row.
+ *
+ * @example
+ * A table backed by a REST API with no direct database access:
+ * ```js
+ * const Workflow = require("@saltcorn/data/models/workflow");
+ * const Form = require("@saltcorn/data/models/form");
+ *
+ * const request = async (cfg, path, opts = {}) => {
+ *   let res;
+ *   try {
+ *     // give up after 5 seconds instead of hanging the page
+ *     res = await fetch(`${cfg.base_url}${path}`, {
+ *       ...opts,
+ *       headers: { "Content-Type": "application/json" },
+ *       signal: AbortSignal.timeout(5000),
+ *     });
+ *   } catch (e) {
+ *     // network error or timeout
+ *     throw new Error(`Could not reach ${cfg.base_url}: ${e.message}`);
+ *   }
+ *   if (!res.ok) throw new Error(`Server answered ${res.status}`);
+ *   return res.status === 204 ? null : await res.json();
+ * };
+ *
+ * module.exports = {
+ *   sc_plugin_api_version: 1,
+ *   table_providers: {
+ *     "Remote tasks": {
+ *       configuration_workflow: () =>
+ *         new Workflow({
+ *           steps: [
+ *             {
+ *               name: "server",
+ *               form: () =>
+ *                 new Form({
+ *                   fields: [
+ *                     { name: "base_url", label: "Base URL", type: "String" },
+ *                   ],
+ *                 }),
+ *             },
+ *           ],
+ *         }),
+ *       fields: async (cfg) => [
+ *         { name: "id", label: "ID", type: "Integer", primary_key: true },
+ *         { name: "title", label: "Title", type: "String" },
+ *         { name: "done", label: "Done", type: "Bool" },
+ *       ],
+ *       get_table: (cfg) => ({
+ *         getRows: async () => await request(cfg, "/tasks"),
+ *         insertRow: async (row) => (await request(cfg, "/tasks", {
+ *           method: "POST",
+ *           body: JSON.stringify(row),
+ *         })).id,
+ *         updateRow: async (row, id) => {
+ *           await request(cfg, `/tasks/${id}`, {
+ *             method: "PATCH",
+ *             body: JSON.stringify(row),
+ *           });
+ *         },
+ *         deleteRows: async (where) => {
+ *           if (where.id === undefined) throw new Error("Delete by id only");
+ *           await request(cfg, `/tasks/${where.id}`, { method: "DELETE" });
+ *         },
+ *       }),
+ *     },
+ *   },
+ * };
+ * ```
+ */
 export type TableProvider = {
   configuration_workflow: (req?: Req) => AbstractWorkflow;
   fields: (cfg: GenObj) => Promise<Array<FieldLike>>;
