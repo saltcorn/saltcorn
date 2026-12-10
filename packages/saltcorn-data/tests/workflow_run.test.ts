@@ -26,6 +26,7 @@ import * as mocks from "./mocks.js";
 import User from "../models/user.js";
 import Table from "../models/table.js";
 import WorkflowTrace from "../models/workflow_trace.js";
+import View from "../models/view.js";
 import { sleep } from "../utils.js";
 const { mockReqRes } = mocks;
 
@@ -643,6 +644,142 @@ describe("Workflow run userform", () => {
     await wfrun.run({ user });
     expect(wfrun.context.x).toBe(2);
     expect(wfrun.status).toBe("Finished");
+  });
+});
+
+describe("Workflow resume waiting run", () => {
+  const getTrigger = () => {
+    const trigger = Trigger.findOne({ name: "resumewf" });
+    assertIsSet(trigger);
+    return trigger;
+  };
+  const clearRuns = async () =>
+    await db.deleteWhere("_sc_workflow_runs", { trigger_id: getTrigger().id });
+  const countRuns = async () =>
+    await WorkflowRun.count({ trigger_id: getTrigger().id });
+  const startRun = async (args: GenObj = {}) => {
+    const user = await User.findOne({ id: 1 });
+    return await getTrigger().runWithoutRow({
+      user,
+      interactive: true,
+      ...args,
+    });
+  };
+  const setResume = async (resume_waiting_run: boolean) =>
+    await Trigger.update(getTrigger().id!, {
+      configuration: { resume_waiting_run },
+    });
+
+  it("should create workflow", async () => {
+    const trigger = await Trigger.create({
+      action: "Workflow",
+      when_trigger: "Never",
+      name: "resumewf",
+    });
+    await WorkflowStep.create({
+      trigger_id: trigger.id!,
+      name: "ask",
+      next_step: "greet",
+      action_name: "UserForm",
+      initial_step: true,
+      configuration: {
+        user_form_questions: [
+          { label: "What is your name", qtype: "Free text", var_name: "name" },
+        ],
+      },
+    });
+    await WorkflowStep.create({
+      trigger_id: trigger.id!,
+      name: "greet",
+      next_step: "",
+      action_name: "Output",
+      initial_step: false,
+      configuration: { output_text: "hello {{name}}" },
+    });
+  });
+  it("should start a new run each time by default", async () => {
+    await clearRuns();
+    const res1 = await startRun();
+    const res2 = await startRun();
+    expect(res1.popup).toBe(
+      `/actions/fill-workflow-form/${res1.__wf_run_id}?resume=1`
+    );
+    expect(res2.__wf_run_id).not.toBe(res1.__wf_run_id);
+    expect(await countRuns()).toBe(2);
+  });
+  it("should resume run waiting on form or output, until finished", async () => {
+    await setResume(true);
+    await clearRuns();
+    const res1 = await startRun();
+    const res2 = await startRun();
+    expect(res2.__wf_run_id).toBe(res1.__wf_run_id);
+    expect(res2.popup).toBe(
+      `/actions/fill-workflow-form/${res1.__wf_run_id}?resume=1`
+    );
+    expect(await countRuns()).toBe(1);
+
+    // answer the form: run now waits on the output step
+    const user = await User.findOne({ id: 1 });
+    assertIsSet(user);
+    const wfrun = await WorkflowRun.findOne({ id: res1.__wf_run_id });
+    await wfrun.provide_form_input({ name: "Tom" });
+    await wfrun.run({ user, interactive: true });
+    expect(wfrun.wait_info.output).toBe("hello Tom");
+    const res3 = await startRun();
+    expect(res3.__wf_run_id).toBe(res1.__wf_run_id);
+
+    // finished runs are not resumed
+    await wfrun.provide_form_input({});
+    await wfrun.run({ user, interactive: true });
+    expect(wfrun.status).toBe("Finished");
+    const res4 = await startRun();
+    expect(res4.__wf_run_id).not.toBe(res1.__wf_run_id);
+    expect(await countRuns()).toBe(2);
+  });
+  it("should only resume run started on the same row", async () => {
+    await clearRuns();
+    const resRow1 = await startRun({ row: { id: 1 } });
+    const resRow2 = await startRun({ row: { id: 2 } });
+    expect(resRow2.__wf_run_id).not.toBe(resRow1.__wf_run_id);
+    const resRow1Again = await startRun({ row: { id: "1" } });
+    expect(resRow1Again.__wf_run_id).toBe(resRow1.__wf_run_id);
+    // no row: latest waiting run of the user
+    const resNoRow = await startRun();
+    expect(resNoRow.__wf_run_id).toBe(resRow2.__wf_run_id);
+    expect(await countRuns()).toBe(2);
+  });
+  it("should not resume for other users, anonymous or non-interactive", async () => {
+    await clearRuns();
+    const res1 = await startRun();
+    const otherUser = await User.findOne({ id: 2 });
+    assertIsSet(otherUser);
+    const resOther = await startRun({ user: otherUser });
+    expect(resOther.__wf_run_id).not.toBe(res1.__wf_run_id);
+    const resAnon = await startRun({ user: undefined });
+    expect(resAnon.__wf_run_id).not.toBe(res1.__wf_run_id);
+    await startRun({ interactive: false });
+    expect(await countRuns()).toBe(4);
+  });
+  it("should resume in workflow room", async () => {
+    await clearRuns();
+    const view = await View.create({
+      name: "resumewfroom",
+      viewtemplate: "WorkflowRoom",
+      configuration: { workflow: "resumewf" },
+      min_role: 100,
+    });
+    const html1 = await view.run({}, mockReqRes);
+    const run = await WorkflowRun.findOne({ trigger_id: getTrigger().id });
+    expect(run.status).toBe("Waiting");
+    expect(html1).toContain(`id="wfroom-${run.id}"`);
+    const html2 = await view.run({}, mockReqRes);
+    expect(html2).toContain(`id="wfroom-${run.id}"`);
+    expect(await countRuns()).toBe(1);
+
+    await setResume(false);
+    const html3 = await view.run({}, mockReqRes);
+    expect(html3).not.toContain(`id="wfroom-${run.id}"`);
+    expect(await countRuns()).toBe(2);
   });
 });
 

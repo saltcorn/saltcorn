@@ -220,6 +220,31 @@ class WorkflowRun {
     return true;
   }
 
+  /**
+   * Latest run of a workflow started by this user that is paused on a form or
+   * output step they can fill, so it can be resumed instead of starting anew.
+   * @param trigger_id the workflow
+   * @param user only logged-in users can resume
+   * @param match_context context values the run must also have, e.g. the row id
+   */
+  static async findWaitingForUser(
+    trigger_id: number,
+    user: AbstractUser | undefined,
+    match_context: Row = {}
+  ): Promise<WorkflowRun | undefined> {
+    if (!user?.id) return undefined;
+    const runs = await WorkflowRun.find(
+      { trigger_id, started_by: user.id, status: "Waiting" },
+      { orderBy: "id", orderDesc: true }
+    );
+    return runs.find(
+      (run) =>
+        (run.wait_info?.form || run.wait_info?.output) &&
+        run.user_allowed_to_fill_form(user) &&
+        Object.entries(match_context).every(([k, v]) => run.context?.[k] == v)
+    );
+  }
+
   //get worklows that can be resumed by scheduler
   static async getResumableWorkflows() {
     const state = getState()!;
