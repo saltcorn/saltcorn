@@ -203,6 +203,18 @@ describe("files admin", () => {
         toSucceedWithImage({ lengthIs: (bs) => bs < 100000 && bs > 2000 })
       );
   });
+  it("not serve resize-cache files directly", async () => {
+    // thumbnails have no permissions of their own; rick.png is staff-only
+    const cached = path.join(
+      db.connectObj.file_store,
+      db.getTenantSchema(),
+      "_resized_rick.png_w100"
+    );
+    await fs.writeFile(cached, "thumbnail");
+    const app = await getApp({ disableCsrf: true });
+    await request(app).get("/files/serve/_resized_rick.png_w100").expect(404);
+    await fs.unlink(cached);
+  });
   it("not download file to public", async () => {
     const app = await getApp({ disableCsrf: true });
     await request(app).get("/files/download/rick.png").expect(404);
