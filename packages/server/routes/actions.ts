@@ -735,6 +735,13 @@ const getWorkflowConfig = async (
         label: "Save step traces for each run",
         type: "Bool",
       },
+      {
+        name: "reopen_waiting_run",
+        label: "Reopen user's waiting run",
+        // sublabel:
+        //   "If the user has a run waiting on a form or output, reopen it instead of starting a new one. From a row, only a run started on that row.",
+        type: "Bool",
+      },
     ],
   });
   trigCfgForm.values = trigger.configuration;
@@ -1760,7 +1767,14 @@ router.post(
     } else if (trigger.action === "Workflow") {
       form = new Form({
         action: `/actions/configure/${id}`,
-        fields: [{ name: "save_traces", label: "Save traces", type: "Bool" }],
+        fields: [
+          { name: "save_traces", label: "Save traces", type: "Bool" },
+          {
+            name: "reopen_waiting_run",
+            label: "Reopen user's waiting run",
+            type: "Bool",
+          },
+        ],
       });
     } else {
       const cfgFields = await getActionConfigFields(action, table, {
