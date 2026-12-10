@@ -238,7 +238,7 @@ const run = async (
     if (!wfRun) return isPreview ? "No runs yet" : "Run not found";
     if (wfRun.started_by != req.user?.id && req.user?.role_id != 1)
       return "Not authorized";
-  } else if (trigger!.configuration?.resume_waiting_run)
+  } else if (trigger!.configuration?.reopen_waiting_run)
     // pick up this user's paused run instead of starting a blank one
     wfRun = await WorkflowRun.findWaitingForUser(trigger!.id!, req.user);
 

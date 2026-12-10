@@ -736,10 +736,10 @@ const getWorkflowConfig = async (
         type: "Bool",
       },
       {
-        name: "resume_waiting_run",
-        label: "Resume user's unfinished run",
-        sublabel:
-          "If the user has a run waiting on a form or output, reopen it instead of starting a new one. From a row, only a run started on that row.",
+        name: "reopen_waiting_run",
+        label: "Reopen user's waiting run",
+        // sublabel:
+        //   "If the user has a run waiting on a form or output, reopen it instead of starting a new one. From a row, only a run started on that row.",
         type: "Bool",
       },
     ],
@@ -1770,8 +1770,8 @@ router.post(
         fields: [
           { name: "save_traces", label: "Save traces", type: "Bool" },
           {
-            name: "resume_waiting_run",
-            label: "Resume user's unfinished run",
+            name: "reopen_waiting_run",
+            label: "Reopen user's waiting run",
             type: "Bool",
           },
         ],

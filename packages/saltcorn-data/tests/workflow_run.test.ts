@@ -647,7 +647,7 @@ describe("Workflow run userform", () => {
   });
 });
 
-describe("Workflow resume waiting run", () => {
+describe("Workflow reopen waiting run", () => {
   const getTrigger = () => {
     const trigger = Trigger.findOne({ name: "resumewf" });
     assertIsSet(trigger);
@@ -665,9 +665,9 @@ describe("Workflow resume waiting run", () => {
       ...args,
     });
   };
-  const setResume = async (resume_waiting_run: boolean) =>
+  const setReopen = async (reopen_waiting_run: boolean) =>
     await Trigger.update(getTrigger().id!, {
-      configuration: { resume_waiting_run },
+      configuration: { reopen_waiting_run },
     });
 
   it("should create workflow", async () => {
@@ -707,8 +707,8 @@ describe("Workflow resume waiting run", () => {
     expect(res2.__wf_run_id).not.toBe(res1.__wf_run_id);
     expect(await countRuns()).toBe(2);
   });
-  it("should resume run waiting on form or output, until finished", async () => {
-    await setResume(true);
+  it("should reopen run waiting on form or output, until finished", async () => {
+    await setReopen(true);
     await clearRuns();
     const res1 = await startRun();
     const res2 = await startRun();
@@ -728,7 +728,7 @@ describe("Workflow resume waiting run", () => {
     const res3 = await startRun();
     expect(res3.__wf_run_id).toBe(res1.__wf_run_id);
 
-    // finished runs are not resumed
+    // finished runs are not reopened
     await wfrun.provide_form_input({});
     await wfrun.run({ user, interactive: true });
     expect(wfrun.status).toBe("Finished");
@@ -736,7 +736,7 @@ describe("Workflow resume waiting run", () => {
     expect(res4.__wf_run_id).not.toBe(res1.__wf_run_id);
     expect(await countRuns()).toBe(2);
   });
-  it("should only resume run started on the same row", async () => {
+  it("should only reopen run started on the same row", async () => {
     await clearRuns();
     const resRow1 = await startRun({ row: { id: 1 } });
     const resRow2 = await startRun({ row: { id: 2 } });
@@ -748,7 +748,7 @@ describe("Workflow resume waiting run", () => {
     expect(resNoRow.__wf_run_id).toBe(resRow2.__wf_run_id);
     expect(await countRuns()).toBe(2);
   });
-  it("should not resume for other users, anonymous or non-interactive", async () => {
+  it("should not reopen for other users, anonymous or non-interactive", async () => {
     await clearRuns();
     const res1 = await startRun();
     const otherUser = await User.findOne({ id: 2 });
@@ -760,7 +760,7 @@ describe("Workflow resume waiting run", () => {
     await startRun({ interactive: false });
     expect(await countRuns()).toBe(4);
   });
-  it("should resume in workflow room", async () => {
+  it("should reopen in workflow room", async () => {
     await clearRuns();
     const view = await View.create({
       name: "resumewfroom",
@@ -776,7 +776,7 @@ describe("Workflow resume waiting run", () => {
     expect(html2).toContain(`id="wfroom-${run.id}"`);
     expect(await countRuns()).toBe(1);
 
-    await setResume(false);
+    await setReopen(false);
     const html3 = await view.run({}, mockReqRes);
     expect(html3).not.toContain(`id="wfroom-${run.id}"`);
     expect(await countRuns()).toBe(2);

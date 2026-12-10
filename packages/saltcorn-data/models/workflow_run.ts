@@ -222,9 +222,9 @@ class WorkflowRun {
 
   /**
    * Latest run of a workflow started by this user that is paused on a form or
-   * output step they can fill, so it can be resumed instead of starting anew.
+   * output step they can fill, so it can be reopened instead of starting anew.
    * @param trigger_id the workflow
-   * @param user only logged-in users can resume
+   * @param user only logged-in users can reopen a run
    * @param match_context context values the run must also have, e.g. the row id
    */
   static async findWaitingForUser(

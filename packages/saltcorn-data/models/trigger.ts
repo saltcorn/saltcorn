@@ -458,7 +458,7 @@ class Trigger implements AbstractTrigger {
 
     if (this.action === "Workflow") {
       const user = runargs?.user || runargs?.req?.user;
-      if (this.configuration?.resume_waiting_run && runargs?.interactive) {
+      if (this.configuration?.reopen_waiting_run && runargs?.interactive) {
         // reopen the user's paused run; from a row, only one started on that row
         const pk_name = table?.pk_name || "id";
         const row_id = runargs?.row?.[pk_name];
