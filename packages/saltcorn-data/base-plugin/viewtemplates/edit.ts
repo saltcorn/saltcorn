@@ -1568,12 +1568,19 @@ const prepare = async (
     }
   });
   setDateLocales(form, req.getLocale());
+  const pkValue = body[table.pk_name];
+  // use the stored row, as on GET, so formulas evaluated by transformForm
+  // (view link / embedded view extra state, tab show if) see its fields
+  const storedRow =
+    pkValue && !table.composite_pk_names
+      ? await getRowByIdQuery?.({ [table.pk_name]: pkValue })
+      : null;
   await transformForm({
     form,
     table,
     req,
     res,
-    row: body[table.pk_name] ? { [table.pk_name]: body[table.pk_name] } : null,
+    row: pkValue ? storedRow || { [table.pk_name]: pkValue } : null,
     getRowQuery,
     viewname,
     optionsQuery,
