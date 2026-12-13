@@ -1071,6 +1071,44 @@ class View implements AbstractView {
     return { embeddedViews, linkedViews };
   }
 
+  /**
+   * Names of the views, pages and menu items that use this view by name.
+   * Renaming the view does not update them, so they break.
+   */
+  async inbound_references(): Promise<{
+    views: string[];
+    pages: string[];
+    menu_items: string[];
+  }> {
+    const { embeddedViews, linkedViews } =
+      await this.inbound_connected_objects();
+    const views = [
+      ...new Set(
+        [...(embeddedViews || []), ...(linkedViews || [])].map((v) => v.name)
+      ),
+    ];
+    const pages: string[] = [];
+    for (const page of await Page.find({}, { cached: true })) {
+      const conn = page.connected_objects();
+      if (
+        [...(conn.embeddedViews || []), ...(conn.linkedViews || [])].some(
+          (v) => v.name === this.name
+        )
+      )
+        pages.push(page.name);
+    }
+    const menu_items: string[] = [];
+    const searchMenu = (items: any[]) => {
+      for (const item of items || []) {
+        if (item?.type === "View" && item.viewname === this.name)
+          menu_items.push(item.label || item.viewname);
+        if (Array.isArray(item?.subitems)) searchMenu(item.subitems);
+      }
+    };
+    searchMenu(getState()!.getConfig("menu_items", []));
+    return { views, pages, menu_items };
+  }
+
   async connected_objects(): Promise<ConnectedObjects> {
     const Table = (await import("./table.js")).default;
     const viewTbl = this.table_id

@@ -382,6 +382,30 @@ const viewForm = async (req: Req, tableOptions: any, roles: any, pages: any, val
 };
 
 /**
+ * One line listing what View.inbound_references found, e.g.
+ * "Views: feed1. Pages: home", or "" when nothing uses the view
+ * @param refs
+ * @param req
+ * @returns {string}
+ */
+const viewReferencesList = (
+  refs: { views: string[]; pages: string[]; menu_items: string[] },
+  req: Req
+): string =>
+  (
+    [
+      [req.__("Views"), refs.views],
+      [req.__("Pages"), refs.pages],
+      [req.__("Menu items"), refs.menu_items],
+    ] as Array<[string, string[]]>
+  )
+    .filter(([, names]) => names.length > 0)
+    .map(
+      ([label, names]) => `${label}: ${names.map((n) => text(n)).join(", ")}`
+    )
+    .join(". ");
+
+/**
  * @name get/edit/:viewname
  * @function
  * @memberof module:routes/viewedit~vieweditRouter
@@ -415,6 +439,20 @@ router.get(
     const pages = (await Page.find())!;
     const form = await viewForm(req, tableOptions, roles, pages, viewrow);
     const inbound_connected = await viewrow.inbound_connected_objects();
+    const referencesList = viewReferencesList(
+      await viewrow.inbound_references(),
+      req
+    );
+    const renameWarning = referencesList
+      ? div(
+          { class: "alert alert-warning", role: "alert" },
+          req.__(
+            "Renaming this view will break the views, pages and menu items that use it by name. They are not updated automatically."
+          ),
+          " ",
+          referencesList
+        )
+      : "";
     form.hidden("id");
     form.onChange = `saveAndContinue(this)`;
     res.sendWrap(req.__(`Edit view`), {
@@ -436,7 +474,7 @@ router.get(
             viewrow.viewtemplate,
             viewrow.table_name
           ),
-          contents: renderForm(form, req.csrfToken()),
+          contents: renameWarning + renderForm(form, req.csrfToken()),
         },
         {
           type: "card",
@@ -582,7 +620,23 @@ router.post(
         }
         //const table = Table.findOne({ name: v.table_name })!;
         delete v.table_name;
+        let renameWarning = "";
         if ((req.body || {}).id) {
+          const before = View.findOne({ id: +(req.body || {}).id });
+          if (before && before.name !== v.name) {
+            // look up what uses the old name before it changes
+            const referencesList = viewReferencesList(
+              await before.inbound_references(),
+              req
+            );
+            if (referencesList)
+              renameWarning = req.__(
+                "View renamed from %s to %s. These still use the old name and will show an error until you update them: %s",
+                text(before.name),
+                text(v.name),
+                referencesList
+              );
+          }
           await View.update(v, +(req.body || {}).id);
         } else {
           if (vt.initial_config) v.configuration = await vt.initial_config(v);
@@ -596,14 +650,26 @@ router.post(
           entity_type: "View",
           entity_name: v.name,
         });
-        if (req.xhr) res.json({ success: "ok" });
-        else
+        if (req.xhr)
+          res.json({
+            success: "ok",
+            ...(renameWarning
+              ? {
+                  notify: renameWarning,
+                  notify_type: "warning",
+                  toast_title: req.__("View renamed"),
+                }
+              : {}),
+          });
+        else {
+          if (renameWarning) req.flash("warning", renameWarning);
           res.redirect(
             addOnDoneRedirect(
               `/viewedit/config/${encodeURIComponent(v.name)}`,
               req
             )
           );
+        }
       }
     } else {
       sendForm(form);
