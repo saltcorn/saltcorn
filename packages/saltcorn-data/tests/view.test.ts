@@ -1,6 +1,9 @@
 import Table from "../models/table.js";
 import Field from "../models/field.js";
 import View from "../models/view.js";
+import Page from "../models/page.js";
+import Trigger from "../models/trigger.js";
+import { save_menu_items } from "../models/config.js";
 import db from "../db/index.js";
 import * as mocks from "./mocks.js";
 import { getState } from "../db/state.js";
@@ -773,5 +776,154 @@ describe("view slug", () => {
     assertIsSet(v);
     const res = await v.run({}, mockReqRes);
     expect(res).toContain('<a href="/view/authorshow/1">authorshow</a>');
+  });
+});
+
+describe("View rename", () => {
+  it("updates what uses the view by name", async () => {
+    const books = Table.findOne({ name: "books" })!;
+    assertIsSet(books);
+    const show = await View.create({
+      table_id: books.id,
+      name: "rn_show",
+      viewtemplate: "Show",
+      min_role: 100,
+      configuration: {
+        viewname: "rn_show",
+        columns: [
+          { type: "Field", fieldview: "as_text", field_name: "author" },
+        ],
+        layout: { type: "field", fieldview: "as_text", field_name: "author" },
+      },
+    });
+    const feed = await View.create({
+      table_id: books.id,
+      name: "rn_feed",
+      viewtemplate: "Feed",
+      min_role: 100,
+      configuration: {
+        cols_lg: 1,
+        cols_md: 1,
+        cols_sm: 1,
+        cols_xl: 1,
+        in_card: false,
+        viewname: "rn_feed",
+        show_view: "rn_show",
+        descending: false,
+        order_field: "author",
+        view_to_create: "",
+        create_view_display: "Link",
+      },
+    });
+    const lsl = await View.create({
+      table_id: books.id,
+      name: "rn_lsl",
+      viewtemplate: "ListShowList",
+      min_role: 100,
+      configuration: {
+        list_view: "authorlist",
+        show_view: "rn_show",
+        subtables: { "ChildList:rn_show.patients.favbook": true },
+      },
+    });
+    const edit = await View.create({
+      table_id: books.id,
+      name: "rn_edit",
+      viewtemplate: "Edit",
+      min_role: 100,
+      configuration: {
+        view_when_done: "rn_show",
+        formula_destinations: [{ view: "rn_show.id", expression: "true" }],
+      },
+    });
+    const page = await Page.create({
+      name: "rn_page",
+      title: "rn",
+      description: "rn",
+      min_role: 100,
+      layout: {
+        above: [
+          { type: "view", view: "rn_feed", name: "v1", state: "shared" },
+          {
+            type: "link",
+            link_src: "View",
+            url: "/view/rn_show?id=1",
+            text: "Show",
+          },
+        ],
+      },
+    });
+    const trigger = await Trigger.create({
+      name: "rn_trigger",
+      action: "navigate",
+      when_trigger: "Never",
+      configuration: { nav_action: "Go to View", view: "rn_show" },
+    });
+    const state = getState()!;
+    const oldMenu = state.getConfigCopy("menu_items", []);
+    const oldSearch = state.getConfigCopy("globalSearch", {});
+    await save_menu_items([
+      ...oldMenu,
+      { type: "View", label: "RN", viewname: "rn_show", min_role: 100 },
+    ]);
+    await state.setConfig("globalSearch", { books: "rn_show" });
+    try {
+      const refs = await show.inbound_references();
+      expect(refs.views.sort()).toEqual(["rn_edit", "rn_feed", "rn_lsl"]);
+
+      // the ListShowList key and Edit destinations split the name on "."
+      const plan = await show.rename_plan("rn.show");
+      expect(plan.conflicts.sort()).toEqual(["rn_edit", "rn_lsl"]);
+      await expect(show.rename("rn.show")).rejects.toThrow();
+      expect(View.findOne({ name: "rn_show" })).toBeTruthy();
+
+      const done = await show.rename("rn_show2");
+      expect(done.views.sort()).toEqual(["rn_edit", "rn_feed", "rn_lsl"]);
+      expect(done.pages).toEqual(["rn_page"]);
+      expect(done.triggers).toEqual(["rn_trigger"]);
+      expect(done.menu_items).toEqual(["RN"]);
+      expect(done.settings).toEqual(["Global search"]);
+      expect(show.name).toBe("rn_show2");
+
+      expect(View.findOne({ name: "rn_show" })).toBeFalsy();
+      const renamed = View.findOne({ name: "rn_show2" });
+      assertIsSet(renamed);
+      expect(renamed.configuration.viewname).toBe("rn_show2");
+      const feed2 = View.findOne({ name: "rn_feed" });
+      assertIsSet(feed2);
+      expect(feed2.configuration.show_view).toBe("rn_show2");
+      expect(await feed2.run({}, mockReqRes)).toContain("Melville");
+      const lsl2 = View.findOne({ name: "rn_lsl" });
+      assertIsSet(lsl2);
+      expect(lsl2.configuration.show_view).toBe("rn_show2");
+      expect(lsl2.configuration.list_view).toBe("authorlist");
+      expect(Object.keys(lsl2.configuration.subtables)).toEqual([
+        "ChildList:rn_show2.patients.favbook",
+      ]);
+      const edit2 = View.findOne({ name: "rn_edit" });
+      assertIsSet(edit2);
+      expect(edit2.configuration.view_when_done).toBe("rn_show2");
+      expect(edit2.configuration.formula_destinations[0].view).toBe(
+        "rn_show2.id"
+      );
+      const page2 = Page.findOne({ name: "rn_page" });
+      assertIsSet(page2);
+      const above = (page2.layout as any).above;
+      expect(above[0].view).toBe("rn_feed");
+      expect(above[1].url).toBe("/view/rn_show2?id=1");
+      const trigger2 = Trigger.findOne({ name: "rn_trigger" });
+      assertIsSet(trigger2);
+      expect(trigger2.configuration.view).toBe("rn_show2");
+      const menu = state.getConfig("menu_items", []);
+      expect(menu[menu.length - 1].viewname).toBe("rn_show2");
+      expect(state.getConfig("globalSearch", {}).books).toBe("rn_show2");
+    } finally {
+      await save_menu_items(oldMenu);
+      await state.setConfig("globalSearch", oldSearch);
+      await trigger.delete();
+      await page.delete();
+      for (const v of [edit, lsl, feed]) await v.delete();
+      await View.delete({ id: show.id });
+    }
   });
 });

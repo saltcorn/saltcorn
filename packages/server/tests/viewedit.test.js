@@ -771,16 +771,17 @@ describe("Library", () => {
   });
 });
 
-describe("viewedit rename warning", () => {
+describe("viewedit rename updates references", () => {
   let viewId;
+  let unusedId;
   let oldMenu;
-  const saveView = (app, loginCookie, name, xhr) => {
+  const saveView = (app, loginCookie, id, name, xhr) => {
     const req = request(app).post("/viewedit/save");
     if (xhr) req.set("X-Requested-With", "XMLHttpRequest");
     return req
       .send("viewtemplate=Show")
       .send("table_name=books")
-      .send("id=" + viewId)
+      .send("id=" + id)
       .send("name=" + name)
       .send("min_role=100")
       .set("Cookie", loginCookie);
@@ -795,6 +796,14 @@ describe("viewedit rename warning", () => {
       configuration: { columns: [], layout: { above: [] } },
     });
     viewId = view.id;
+    const unused = await View.create({
+      name: "rename_unused",
+      table_id: table.id,
+      viewtemplate: "Show",
+      min_role: 100,
+      configuration: { columns: [], layout: { above: [] } },
+    });
+    unusedId = unused.id;
     await Page.create({
       name: "uses_rename_target",
       title: "Uses rename target",
@@ -822,57 +831,89 @@ describe("viewedit rename warning", () => {
     await save_menu_items(oldMenu);
     const page = Page.findOne({ name: "uses_rename_target" });
     if (page) await page.delete();
-    const view = View.findOne({ id: viewId });
-    if (view) await view.delete();
+    for (const id of [viewId, unusedId]) {
+      const view = View.findOne({ id });
+      if (view) await view.delete();
+    }
   });
+  const menuViewname = () => {
+    const menu = getState().getConfig("menu_items", []);
+    return menu[menu.length - 1].viewname;
+  };
 
-  it("warns on the edit page when the view is used", async () => {
+  it("notes on the edit page what a rename updates", async () => {
     const app = await getApp({ disableCsrf: true });
     const loginCookie = await getAdminLoginCookie();
     await request(app)
       .get("/viewedit/edit/rename_target")
       .set("Cookie", loginCookie)
-      .expect(toInclude("Renaming this view will break"))
+      .expect(toInclude("Renaming this view also updates what uses it by name"))
       .expect(toInclude("uses_rename_target"))
       .expect(toInclude("Rename target menu"));
   });
-  it("warns when an autosave renames a used view", async () => {
+  it("updates the page and menu when an autosave renames the view", async () => {
     const app = await getApp({ disableCsrf: true });
     const loginCookie = await getAdminLoginCookie();
-    await saveView(app, loginCookie, "rename_target2", true)
+    await saveView(app, loginCookie, viewId, "rename_target2", true)
       .expect(200)
       .expect((res) => {
         expect(res.body.success).toBe("ok");
-        expect(res.body.notify_type).toBe("warning");
-        expect(res.body.notify).toContain("rename_target2");
+        expect(res.body.notify_type).toBe("success");
+        expect(res.body.notify).toContain(
+          "View renamed from rename_target to rename_target2."
+        );
+        expect(res.body.notify).toContain("Also updated");
         expect(res.body.notify).toContain("uses_rename_target");
         expect(res.body.notify).toContain("Rename target menu");
       });
+    const page = Page.findOne({ name: "uses_rename_target" });
+    expect(page.layout.above[0].view).toBe("rename_target2");
+    expect(menuViewname()).toBe("rename_target2");
+    await request(app)
+      .get("/page/uses_rename_target")
+      .set("Cookie", loginCookie)
+      .expect(200);
   });
-  it("does not warn when nothing uses the view", async () => {
+  it("does not note anything when nothing uses the view", async () => {
     const app = await getApp({ disableCsrf: true });
     const loginCookie = await getAdminLoginCookie();
-    // the page and menu item still name rename_target, not rename_target2
     await request(app)
-      .get("/viewedit/edit/rename_target2")
+      .get("/viewedit/edit/rename_unused")
       .set("Cookie", loginCookie)
-      .expect(toNotInclude("Renaming this view will break"));
-    await saveView(app, loginCookie, "rename_target", true)
+      .expect(toNotInclude("Renaming this view also updates"));
+    await saveView(app, loginCookie, unusedId, "rename_unused2", true)
       .expect(200)
       .expect((res) => {
         expect(res.body.success).toBe("ok");
         expect(res.body.notify).toBeUndefined();
       });
   });
-  it("flashes the warning when Configure renames a used view", async () => {
+  it("flashes what was updated when Configure renames the view", async () => {
     const app = await getApp({ disableCsrf: true });
     const loginCookie = await getAdminLoginCookie();
-    await saveView(app, loginCookie, "rename_target2", false).expect(
-      toRedirect("/viewedit/config/rename_target2")
+    await saveView(app, loginCookie, viewId, "rename_target3", false).expect(
+      toRedirect("/viewedit/config/rename_target3")
     );
     await request(app)
-      .get("/viewedit/config/rename_target2")
+      .get("/viewedit/config/rename_target3")
       .set("Cookie", loginCookie)
-      .expect(toInclude("These still use the old name"));
+      .expect(toInclude("Also updated"));
+    expect(menuViewname()).toBe("rename_target3");
+  });
+  it("refuses a name that a reference cannot hold", async () => {
+    const app = await getApp({ disableCsrf: true });
+    const loginCookie = await getAdminLoginCookie();
+    // the page's view segment has no relation, so ":" would be misread
+    await saveView(app, loginCookie, viewId, "rename:bad", true)
+      .expect(400)
+      .expect((res) => {
+        expect(res.body.error).toContain("cannot contain");
+        expect(res.body.error).toContain("uses_rename_target");
+      });
+    await saveView(app, loginCookie, viewId, "rename:bad", false)
+      .expect(200)
+      .expect(toInclude("cannot contain"));
+    expect(View.findOne({ id: viewId }).name).toBe("rename_target3");
+    expect(menuViewname()).toBe("rename_target3");
   });
 });
