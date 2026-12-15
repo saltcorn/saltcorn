@@ -304,3 +304,85 @@ describe("changing field type to and from key to provider table", () => {
     await addrTable().enable_fkey_constraints();
   });
 });
+
+// From a database table through another database table onto a provider
+// table: SQL can't join the provider table, so the whole path is looked up.
+describe("joins onto provider table through a database table", () => {
+  const letterTable = () => {
+    const t = Table.findOne({ name: "ProvLetter" });
+    assertIsSet(t);
+    return t;
+  };
+  const letterJoinFields = (expression: string) => {
+    const joinFields: any = {};
+    add_free_variables_to_joinfields(
+      freeVariables(expression),
+      joinFields,
+      letterTable().fields
+    );
+    return joinFields;
+  };
+  it("creates table", async () => {
+    const letter = await Table.create("ProvLetter");
+    await Field.create({
+      table: letter,
+      name: "subject",
+      label: "Subject",
+      type: "String",
+    });
+    await Field.create({
+      table: letter,
+      name: "addr",
+      label: "Address",
+      type: "Key to ProvAddress",
+    });
+    await getState()!.refresh_tables();
+    const elm = await addrTable().getRow({ street: "Elm St" });
+    assertIsSet(elm);
+    expect(elm.owner).toBe(1);
+    await letterTable().insertRow({ subject: "Hi", addr: elm.id });
+  });
+  it("looks up explicit through joinfield", async () => {
+    const rows = await letterTable().getJoinedRows({
+      joinFields: {
+        owner_name: { ref: "addr", through: "owner", target: "name" },
+      },
+    });
+    expect(rows[0].owner_name).toBe("Alice");
+  });
+  it("looks up dot notation joinfield", async () => {
+    const rows = await letterTable().getJoinedRows({
+      joinFields: letterJoinFields("addr.owner.name"),
+    });
+    expect(rows[0].addr.owner.name).toBe("Alice");
+  });
+  it("looks up half-h notation joinfield", async () => {
+    const rows = await letterTable().getJoinedRows({
+      joinFields: letterJoinFields("addrⱵownerⱵname"),
+    });
+    expect(rows[0]["addrⱵownerⱵname"]).toBe("Alice");
+  });
+  it("looks up three hops", async () => {
+    const rows = await letterTable().getJoinedRows({
+      joinFields: letterJoinFields("addr.owner.favbook.author"),
+    });
+    expect(rows[0].addr.owner.favbook.author).toBe("Herman Melville");
+  });
+  it("calculates stored field and recalculates when the address changes owner", async () => {
+    await Field.create({
+      table: letterTable(),
+      name: "owner_name",
+      label: "Owner name",
+      type: "String",
+      calculated: true,
+      stored: true,
+      expression: "addr.owner.name",
+    });
+    await getState()!.refresh_tables();
+    const letter = await letterTable().getRow({ subject: "Hi" });
+    expect(letter?.owner_name).toBe("Alice");
+    await addrTable().updateRow({ owner: 2 }, letter?.addr);
+    const letter1 = await letterTable().getRow({ subject: "Hi" });
+    expect(letter1?.owner_name).toBe("Bob");
+  });
+});
