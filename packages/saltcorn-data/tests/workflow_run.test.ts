@@ -1,5 +1,6 @@
 import Form from "../models/form.js";
 import Field from "../models/field.js";
+import File from "../models/file.js";
 import WorkflowRun from "../models/workflow_run.js";
 import WorkflowStep from "../models/workflow_step.js";
 import Trigger from "../models/trigger.js";
@@ -486,6 +487,83 @@ describe("Workflow run actions", () => {
     expect(wfrun.context.books[0].pages).toBe(124);
     expect(wfrun.context.books[0].author).toBe("Mary Contrary");
     expect(wfrun.context.books[0].publisher).toBe(2);
+  });
+});
+
+describe("Workflow run saved actions configured for a table", () => {
+  it("should download the file in the configured file field", async () => {
+    const user = await User.findOne({ id: 1 });
+    assertIsSet(user);
+    const table = await Table.create("wf_documents");
+    await Field.create({ table, name: "doc", label: "Doc", type: "File" });
+    const file = await File.from_contents(
+      "wf_doc.txt",
+      "text/plain",
+      "hello workflow",
+      user.id!
+    );
+    const id = await table.insertRow({ doc: file.path_to_serve });
+    await Trigger.create({
+      action: "download_file_to_browser",
+      table_id: table.id,
+      name: "DownloadDoc",
+      when_trigger: "Never",
+      configuration: { file_field: "doc" },
+    });
+    const wf = await Trigger.create({
+      action: "Workflow",
+      when_trigger: "Never",
+      name: "wf_download_doc",
+    });
+    await WorkflowStep.create({
+      trigger_id: wf.id!,
+      name: "download_step",
+      next_step: "",
+      action_name: "DownloadDoc",
+      initial_step: true,
+      configuration: {},
+    });
+    const row = await table.getRow({ id });
+    assertIsSet(row);
+    const wfrun = await WorkflowRun.create({
+      trigger_id: wf.id!,
+      context: { ...row },
+    });
+    await wfrun.run({ user });
+    expect(wfrun.status).toBe("Finished");
+    expect(wfrun.context.download?.filename).toBe("wf_doc.txt");
+  });
+  it("should offer actions saved for a table in workflow steps only", async () => {
+    const table = Table.findOne({ name: "wf_documents" });
+    assertIsSet(table);
+    await Trigger.create({
+      action: "duplicate_row",
+      table_id: table.id,
+      name: "DuplicateDoc",
+      when_trigger: "Never",
+      configuration: {},
+    });
+    const savedActions = (opts: any[]) =>
+      opts.find((o) => o.label === "Triggers")?.options || [];
+    const workflowStepOptions = Trigger.action_options({
+      notRequireRow: true,
+      noMultiStep: true,
+      apiNeverTriggers: true,
+      builtInLabel: "Workflow Actions",
+      builtIns: [],
+      forWorkflow: true,
+    });
+    expect(savedActions(workflowStepOptions)).toContain("DownloadDoc");
+    // duplicate_row is disabled in workflows
+    expect(savedActions(workflowStepOptions)).not.toContain("DuplicateDoc");
+    const pageBuilderOptions = Trigger.action_options({
+      notRequireRow: true,
+      apiNeverTriggers: true,
+      forBuilder: true,
+      builtInLabel: "Page Actions",
+      builtIns: ["GoBack"],
+    });
+    expect(savedActions(pageBuilderOptions)).not.toContain("DownloadDoc");
   });
 });
 

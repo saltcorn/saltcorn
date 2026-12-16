@@ -816,12 +816,14 @@ class Trigger implements AbstractTrigger {
     allTriggers,
     noWorkflows,
     onlyWorkflows,
+    forWorkflow,
   }: {
     tableTriggers?: number;
     apiNeverTriggers?: boolean;
     allTriggers?: boolean;
     noWorkflows?: boolean;
     onlyWorkflows?: boolean;
+    forWorkflow?: boolean;
   }): string[] {
     let triggerActions: Array<string> = [];
     if (tableTriggers) {
@@ -844,10 +846,24 @@ class Trigger implements AbstractTrigger {
         when_trigger: { or: ["API call", "Never"] },
         action: { in: Trigger.actionsNotRequiringRow() },
       }).filter((t) => !idLookup.has(t.id));
+      triggersNotRequiringRow.forEach((t) => idLookup.add(t.id));
+
+      // workflow steps also run actions saved for a table, with the
+      // context (or the step's row expression) as the row
+      const workflowTableTriggers = forWorkflow
+        ? Trigger.find({
+            when_trigger: { or: ["API call", "Never"] },
+          }).filter(
+            (t) =>
+              t.table_id &&
+              !idLookup.has(t.id) &&
+              !getState()!.actions[t.action]?.disableInWorkflow
+          )
+        : [];
 
       triggerActions = [
         ...triggerActions,
-        ...[...trs, ...triggersNotRequiringRow]
+        ...[...trs, ...triggersNotRequiringRow, ...workflowTableTriggers]
           .filter((t) => !noWorkflows || t.action !== "Workflow")
           .filter((t) => !onlyWorkflows || t.action === "Workflow")
           .map((tr) => tr.name as string),
@@ -902,6 +918,7 @@ class Trigger implements AbstractTrigger {
       apiNeverTriggers,
       allTriggers,
       noWorkflows: !!forWorkflow,
+      forWorkflow,
     });
     const actions = forWorkflow
       ? Trigger.abbreviated_actions.filter((a) => !a.disableInWorkflow)
