@@ -584,6 +584,85 @@ describe("actions", () => {
       .set("Cookie", loginCookie)
       .expect(toInclude("run successfully with no console output"));
   });
+  describe("test run replays dynamic updates", () => {
+    let wasEnabled;
+    beforeAll(async () => {
+      // the event log settings test above saves enable_dynamic_updates as off
+      wasEnabled = getState().getConfig("enable_dynamic_updates", true);
+      await getState().setConfig("enable_dynamic_updates", true);
+    });
+    afterAll(async () => {
+      await getState().setConfig("enable_dynamic_updates", wasEnabled);
+    });
+    const configureTrigger3 = async (app, loginCookie, code) =>
+      await request(app)
+        .post("/actions/configure/3")
+        .set("Cookie", loginCookie)
+        .send("code=" + encodeURIComponent(code))
+        .expect(toRedirect("/actions/"));
+    it("replays emit_to_client updates on the output page", async () => {
+      const app = await getApp({ disableCsrf: true });
+      const loginCookie = await getAdminLoginCookie();
+      await configureTrigger3(
+        app,
+        loginCookie,
+        `emit_to_client({notify: "hello from test run"}, user.id); console.log("emitted")`
+      );
+      await request(app)
+        .get("/actions/testrun/3")
+        .set("Cookie", loginCookie)
+        .expect(toInclude("emitted"))
+        .expect(toInclude(`"notify":"hello from test run"`));
+    });
+    it("replays emit_to_client updates with no console output", async () => {
+      const app = await getApp({ disableCsrf: true });
+      const loginCookie = await getAdminLoginCookie();
+      await configureTrigger3(
+        app,
+        loginCookie,
+        `emit_to_client({notify: "hello with no output"})`
+      );
+      await request(app)
+        .get("/actions/testrun/3")
+        .set("Cookie", loginCookie)
+        .expect(toRedirect("/actions/"));
+      await request(app)
+        .get("/actions/")
+        .set("Cookie", loginCookie)
+        .expect(toInclude(`"notify":"hello with no output"`));
+    });
+    it("does not replay updates sent to other users", async () => {
+      const app = await getApp({ disableCsrf: true });
+      const loginCookie = await getAdminLoginCookie();
+      await configureTrigger3(
+        app,
+        loginCookie,
+        `emit_to_client({notify: "for another user"}, 999999); emit_to_client({notify: "for public users"}, null); console.log("emitted")`
+      );
+      await request(app)
+        .get("/actions/testrun/3")
+        .set("Cookie", loginCookie)
+        .expect(toInclude("emitted"))
+        .expect(toNotInclude("for another user"))
+        .expect(toNotInclude("for public users"));
+    });
+    it("escapes replayed updates in the script", async () => {
+      const app = await getApp({ disableCsrf: true });
+      const loginCookie = await getAdminLoginCookie();
+      await configureTrigger3(
+        app,
+        loginCookie,
+        `emit_to_client({notify: "</script><b>not markup</b>"}); console.log("emitted")`
+      );
+      await request(app)
+        .get("/actions/testrun/3")
+        .set("Cookie", loginCookie)
+        .expect(
+          toInclude(`"notify":"\\u003c/script>\\u003cb>not markup\\u003c/b>"`)
+        )
+        .expect(toNotInclude("</script><b>not markup"));
+    });
+  });
   it("create api trigger", async () => {
     const app = await getApp({ disableCsrf: true });
     const loginCookie = await getAdminLoginCookie();

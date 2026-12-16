@@ -1794,6 +1794,7 @@ class State {
     userIds?: number[] | null,
     noMultiNodePropagate?: boolean
   ) {
+    captureDynamicUpdateForRequest(data, userIds);
     if (this.hasJoinedDynamicUpdateSockets)
       globalDynamicUpdateEmitter(ten, data, userIds);
     else this.log(5, "emitDynamicUpdate called, but no clients are joined yet");
@@ -1958,6 +1959,32 @@ let globalLogEmitter: Function = () => {};
 let globalCollabEmitter: Function = () => {};
 let globalDynamicUpdateEmitter: Function = () => {};
 let globalRestoreEmitter: Function = () => {};
+
+/**
+ * A request that sets req.capturedDynamicUpdates to an array (as the trigger
+ * test run does) gets a copy of each dynamic update sent to its own user while
+ * it is handled, so the page it renders can replay them: no page of that user
+ * may be subscribed while the browser is loading it.
+ * @param data the dynamic update directives
+ * @param userIds the recipients, as for emitDynamicUpdate
+ */
+const captureDynamicUpdateForRequest = (
+  data: any,
+  userIds?: number[] | null
+) => {
+  // the context holds the full express request, typed narrowly in db-common
+  const req: any = db.getRequestContext()?.req;
+  const captured = req?.capturedDynamicUpdates;
+  const userId = req?.user?.id;
+  if (!Array.isArray(captured) || !userId || !data || typeof data !== "object")
+    return;
+  // null targets public (unauthenticated) users only, never this user
+  if (userIds === null) return;
+  if (Array.isArray(userIds) && !userIds.includes(userId)) return;
+  // the tag belongs to the page that started the action, not the one replaying it
+  const { page_load_tag, ...directives } = data;
+  captured.push(directives);
+};
 
 // the root tenant's state is singleton
 const singleton = new State(db.connectObj.default_schema || "public");
