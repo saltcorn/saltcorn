@@ -386,6 +386,315 @@ describe("RLS CRUD enforcement", () => {
   });
 });
 
+describe("RLS delete at the min_role_write boundary", () => {
+  if (!db.supports_row_level_security) return;
+
+  // role 80 == min_role_write but > min_role_read: may only delete own rows
+  const ATTACKER = { id: 301, role: 80 };
+  const VICTIM = { id: 302, role: 40 };
+  const TBL = "rls_del_boundary_test";
+  let table: Table;
+
+  const asUser = (user: { id: number; role: number }, fn: () => Promise<any>) =>
+    runWithTenant(
+      {
+        tenant: db.getTenantSchema(),
+        req: { user: { id: user.id, role_id: user.role } },
+      },
+      () =>
+        db.withTransaction(async () => {
+          await db.query("SET LOCAL ROLE saltcorn_rls_del_tester");
+          return fn();
+        })
+    );
+
+  beforeAll(async () => {
+    const existing = Table.findOne({ name: TBL });
+    if (existing) await existing.delete();
+    const newTable = await Table.create(TBL);
+    const ownerField = await Field.create({
+      table: newTable,
+      label: "Owner",
+      name: "owner_id",
+      type: "Integer",
+      required: false,
+    });
+    await Field.create({
+      table: newTable,
+      label: "Name",
+      name: "name",
+      type: "String",
+      required: false,
+    });
+    table = Table.findOne({ name: TBL })!;
+    await table.update({
+      min_role_read: 40,
+      min_role_write: 80,
+      ownership_field_id: ownerField.id,
+      rls_enabled: true,
+    });
+    table = Table.findOne({ name: TBL })!;
+    expect(table.rls_enabled).toBe(true);
+    await db.query(`DROP ROLE IF EXISTS saltcorn_rls_del_tester`);
+    await db.query(`CREATE ROLE saltcorn_rls_del_tester NOSUPERUSER NOLOGIN`);
+    const pfx = db.getTenantSchemaPrefix();
+    await db.query(
+      `GRANT SELECT, INSERT, UPDATE, DELETE ON ${pfx}"${TBL}" TO saltcorn_rls_del_tester`
+    );
+    await db.query(
+      `GRANT USAGE ON SEQUENCE ${pfx}"${TBL}_id_seq" TO saltcorn_rls_del_tester`
+    );
+  });
+
+  afterAll(async () => {
+    await table.delete();
+    await db.query(`DROP ROLE IF EXISTS saltcorn_rls_del_tester`);
+  });
+
+  it("cannot delete another user's row by id", async () => {
+    const victimId = await table.insertRow({
+      owner_id: VICTIM.id,
+      name: "victim",
+    });
+    await asUser(ATTACKER, () =>
+      table.deleteRows({ id: victimId }, { id: ATTACKER.id, role_id: 80 })
+    );
+    expect((await table.getRow({ id: victimId }))?.name).toBe("victim");
+    await table.deleteRows({ id: victimId });
+  });
+
+  it("cannot delete another user's row by id list", async () => {
+    const victimId = await table.insertRow({
+      owner_id: VICTIM.id,
+      name: "victim",
+    });
+    await asUser(ATTACKER, () =>
+      table.deleteRows(
+        { id: { in: [victimId] } },
+        { id: ATTACKER.id, role_id: 80 }
+      )
+    );
+    expect((await table.getRow({ id: victimId }))?.name).toBe("victim");
+    await table.deleteRows({ id: victimId });
+  });
+
+  it("cannot delete another user's row with empty where", async () => {
+    const victimId = await table.insertRow({
+      owner_id: VICTIM.id,
+      name: "victim",
+    });
+    const ownId = await table.insertRow({
+      owner_id: ATTACKER.id,
+      name: "own",
+    });
+    await asUser(ATTACKER, () =>
+      table.deleteRows({}, { id: ATTACKER.id, role_id: 80 })
+    );
+    expect((await table.getRow({ id: victimId }))?.name).toBe("victim");
+    expect(await table.getRow({ id: ownId })).toBeNull();
+    await table.deleteRows({ id: victimId });
+  });
+
+  it("can delete own row", async () => {
+    const ownId = await table.insertRow({
+      owner_id: ATTACKER.id,
+      name: "own",
+    });
+    await asUser(ATTACKER, () =>
+      table.deleteRows({ id: ownId }, { id: ATTACKER.id, role_id: 80 })
+    );
+    expect(await table.getRow({ id: ownId })).toBeNull();
+  });
+
+  const runMigration = async () => {
+    // non-literal path: keep tsc from compiling the (plain JS) migration
+    const migPath = ["..", "migrations", "202612170000.js"].join("/");
+    const mig: any = await import(migPath);
+    await (mig.default || mig).js();
+  };
+
+  // no ORM path issues an UPDATE without WHERE, so do it in raw SQL
+  const unfilteredUpdateAs = (
+    user: { id: number; role: number },
+    name: string
+  ) =>
+    asUser(user, async () => {
+      await db.query(`SELECT set_config('app.current_user_id', $1, true)`, [
+        `${user.id}`,
+      ]);
+      await db.query(`SELECT set_config('app.current_user_role', $1, true)`, [
+        `${user.role}`,
+      ]);
+      await db.query(
+        `UPDATE ${db.getTenantSchemaPrefix()}"${TBL}" SET name = $1`,
+        [name]
+      );
+    });
+
+  it("cannot update another user's row with unfiltered UPDATE", async () => {
+    const victimId = await table.insertRow({
+      owner_id: VICTIM.id,
+      name: "victim",
+    });
+    const ownId = await table.insertRow({
+      owner_id: ATTACKER.id,
+      name: "own",
+    });
+    await unfilteredUpdateAs(ATTACKER, "pwned");
+    expect((await table.getRow({ id: victimId }))?.name).toBe("victim");
+    expect((await table.getRow({ id: ownId }))?.name).toBe("pwned");
+    await table.deleteRows({ id: { in: [victimId, ownId] } });
+  });
+
+  it("migration replaces the old UPDATE and DELETE policies", async () => {
+    const pfx = db.getTenantSchemaPrefix();
+    const roleGuc = `(select coalesce(nullif(current_setting('app.current_user_role', true), '')::integer, 1))`;
+    const oldCheck = `(${roleGuc} <= ${table.min_role_write})`;
+    // simulate a table whose policies were created before the fix
+    await db.query(
+      `ALTER POLICY sc_rls_elevated_write_del ON ${pfx}"${TBL}" USING ${oldCheck}`
+    );
+    await db.query(
+      `ALTER POLICY sc_rls_elevated_write_upd ON ${pfx}"${TBL}" USING ${oldCheck} WITH CHECK ${oldCheck}`
+    );
+    await runMigration();
+
+    // RLS stays fully enabled with all policies in place
+    expect(Table.findOne({ name: TBL })?.rls_enabled).toBe(true);
+    const { rows: pols } = await db.query(
+      `SELECT policyname FROM pg_policies WHERE schemaname = $1 AND tablename = $2`,
+      [db.getTenantSchema(), TBL]
+    );
+    expect(pols.map((r: any) => r.policyname).sort()).toEqual([
+      "sc_rls_elevated",
+      "sc_rls_elevated_write_del",
+      "sc_rls_elevated_write_ins",
+      "sc_rls_elevated_write_upd",
+      "sc_rls_owner",
+    ]);
+
+    const victimId = await table.insertRow({
+      owner_id: VICTIM.id,
+      name: "victim",
+    });
+    await unfilteredUpdateAs(ATTACKER, "pwned");
+    expect((await table.getRow({ id: victimId }))?.name).toBe("victim");
+    await asUser(ATTACKER, () =>
+      table.deleteRows({}, { id: ATTACKER.id, role_id: 80 })
+    );
+    expect((await table.getRow({ id: victimId }))?.name).toBe("victim");
+    await table.deleteRows({ id: victimId });
+  });
+
+  it("migration failure on one table does not abort the others", async () => {
+    const pfx = db.getTenantSchemaPrefix();
+    const DECOY = "rls_del_boundary_decoy";
+    const decoy0 = await Table.create(DECOY);
+    const decoyOwner = await Field.create({
+      table: decoy0,
+      label: "Owner",
+      name: "owner_id",
+      type: "Integer",
+      required: false,
+    });
+    await Table.findOne({ name: DECOY })!.update({
+      ownership_field_id: decoyOwner.id,
+      rls_enabled: true,
+    });
+    const proto = Table.prototype as any;
+    const orig = proto.refreshRlsModifyPolicies;
+    try {
+      const roleGuc = `(select coalesce(nullif(current_setting('app.current_user_role', true), '')::integer, 1))`;
+      const oldCheck = `(${roleGuc} <= ${table.min_role_write})`;
+      await db.query(
+        `ALTER POLICY sc_rls_elevated_write_del ON ${pfx}"${TBL}" USING ${oldCheck}`
+      );
+      // a real SQL error on the decoy table aborts the PG transaction
+      proto.refreshRlsModifyPolicies = async function () {
+        if (this.name === DECOY) await db.query("SELECT 1/0");
+        return orig.call(this);
+      };
+      // run like migrate() does for a tenant: in a transaction with context
+      await runWithTenant(db.getTenantSchema(), () =>
+        db.withTransaction(() => runMigration())
+      );
+    } finally {
+      proto.refreshRlsModifyPolicies = orig;
+      await Table.findOne({ name: DECOY })!.delete();
+    }
+
+    const victimId = await table.insertRow({
+      owner_id: VICTIM.id,
+      name: "victim",
+    });
+    await asUser(ATTACKER, () =>
+      table.deleteRows({}, { id: ATTACKER.id, role_id: 80 })
+    );
+    expect((await table.getRow({ id: victimId }))?.name).toBe("victim");
+    await table.deleteRows({ id: victimId });
+  });
+
+  for (const withTenantContext of [false, true])
+    it(`migration runs via migrate() (${
+      withTenantContext ? "tenant context" : "no context"
+    })`, async () => {
+      const pfx = db.getTenantSchemaPrefix();
+      const schema = db.getTenantSchema();
+      const roleGuc = `(select coalesce(nullif(current_setting('app.current_user_role', true), '')::integer, 1))`;
+      const oldCheck = `(${roleGuc} <= ${table.min_role_write})`;
+      await db.query(
+        `ALTER POLICY sc_rls_elevated_write_del ON ${pfx}"${TBL}" USING ${oldCheck}`
+      );
+      await db.query(
+        `ALTER POLICY sc_rls_elevated_write_upd ON ${pfx}"${TBL}" USING ${oldCheck} WITH CHECK ${oldCheck}`
+      );
+      // mark the migration as not yet run
+      await db.deleteWhere("_sc_migrations", { migration: "202612170000" });
+      const { migrate } = await import("../migrate.js");
+      if (withTenantContext)
+        await runWithTenant(schema, () => migrate(schema));
+      else await migrate(schema);
+
+      expect(
+        await db.selectMaybeOne("_sc_migrations", {
+          migration: "202612170000",
+        })
+      ).toBeTruthy();
+      const victimId = await table.insertRow({
+        owner_id: VICTIM.id,
+        name: "victim",
+      });
+      await unfilteredUpdateAs(ATTACKER, "pwned");
+      expect((await table.getRow({ id: victimId }))?.name).toBe("victim");
+      await asUser(ATTACKER, () =>
+        table.deleteRows({}, { id: ATTACKER.id, role_id: 80 })
+      );
+      expect((await table.getRow({ id: victimId }))?.name).toBe("victim");
+      await table.deleteRows({});
+    });
+
+  it("user who can read and write all rows can modify any row", async () => {
+    // role 40 <= min(min_role_read 40, min_role_write 80)
+    const FULL = { id: 303, role: 40 };
+    const victimId = await table.insertRow({
+      owner_id: VICTIM.id,
+      name: "victim",
+    });
+    const otherId = await table.insertRow({
+      owner_id: ATTACKER.id,
+      name: "other",
+    });
+    await unfilteredUpdateAs(FULL, "updated");
+    expect((await table.getRow({ id: victimId }))?.name).toBe("updated");
+    expect((await table.getRow({ id: otherId }))?.name).toBe("updated");
+    await asUser(FULL, () =>
+      table.deleteRows({}, { id: FULL.id, role_id: FULL.role })
+    );
+    expect(await table.getRow({ id: victimId })).toBeNull();
+    expect(await table.getRow({ id: otherId })).toBeNull();
+  });
+});
+
 describe("RLS policy structure", () => {
   if (!db.supports_row_level_security) return;
 

@@ -1448,6 +1448,84 @@ describe("API insert with ownership_formula", () => {
   });
 });
 
+describe("API delete with ownership at the min_role_write boundary", () => {
+  // attacker role 80 == min_role_write but > min_role_read (40): may only
+  // delete rows they own.
+  const setup = async (tableName, useFormula) => {
+    const tbl = await Table.create(tableName, {
+      min_role_read: 40,
+      min_role_write: 80,
+    });
+    await Field.create({ table: tbl, name: "name", type: "String" });
+    if (useFormula) {
+      await Field.create({ table: tbl, name: "author_id", type: "Integer" });
+      await tbl.update({ ownership_formula: "user.id === author_id" });
+    } else {
+      const ofield = await Field.create({
+        table: tbl,
+        name: "owner",
+        type: "Key to users",
+      });
+      await tbl.update({ ownership_field_id: ofield.id });
+    }
+    const t = Table.findOne({ name: tableName });
+    const attacker = await User.findOne({ email: "user@foo.com" });
+    const victim = await User.findOne({ email: "staff@foo.com" });
+    expect(attacker.role_id).toBe(80);
+    const ownerKey = useFormula ? "author_id" : "owner";
+    const victimId = await t.insertRow({
+      name: "victim",
+      [ownerKey]: victim.id,
+    });
+    const ownId = await t.insertRow({ name: "own", [ownerKey]: attacker.id });
+    const token = await attacker.getNewAPIToken();
+    const app = await getApp({ disableCsrf: true });
+    return { t, victimId, ownId, token, app };
+  };
+
+  it("POST delete cannot remove another user's row (ownership field)", async () => {
+    const { t, victimId, ownId, token, app } = await setup(
+      "api_del_boundary_field",
+      false
+    );
+    try {
+      await request(app)
+        .post(`/api/api_del_boundary_field/delete/${victimId}`)
+        .set("Authorization", "Bearer " + token);
+      expect((await t.getRow({ id: victimId }))?.name).toBe("victim");
+
+      await request(app)
+        .post(`/api/api_del_boundary_field/delete/${ownId}`)
+        .set("Authorization", "Bearer " + token)
+        .expect(succeedJsonWith((r) => r === true));
+      expect(await t.getRow({ id: ownId })).toBe(null);
+    } finally {
+      await t.delete();
+    }
+  });
+
+  it("DELETE cannot remove another user's row (ownership formula)", async () => {
+    const { t, victimId, ownId, token, app } = await setup(
+      "api_del_boundary_formula",
+      true
+    );
+    try {
+      await request(app)
+        .delete(`/api/api_del_boundary_formula/${victimId}`)
+        .set("Authorization", "Bearer " + token);
+      expect((await t.getRow({ id: victimId }))?.name).toBe("victim");
+
+      await request(app)
+        .delete(`/api/api_del_boundary_formula/${ownId}`)
+        .set("Authorization", "Bearer " + token)
+        .expect(succeedJsonWith((r) => r === true));
+      expect(await t.getRow({ id: ownId })).toBe(null);
+    } finally {
+      await t.delete();
+    }
+  });
+});
+
 describe("API CSRF protection", () => {
   let adminToken;
 
