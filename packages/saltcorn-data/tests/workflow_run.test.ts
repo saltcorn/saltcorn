@@ -1144,3 +1144,259 @@ describe("Workflow mutex", () => {
     expect(await markers("timeoutlock")).toStrictEqual(["start", "end"]);
   });
 });
+
+describe("Workflow run stop, restart, rerun and resume", () => {
+  const getUser = async () => {
+    const user = await User.findOne({ id: 1 });
+    assertIsSet(user);
+    return user;
+  };
+  const twoStepWorkflow = async (name: string, firstCode: string) => {
+    const trigger = await Trigger.create({
+      action: "Workflow",
+      when_trigger: "Never",
+      name,
+    });
+    await WorkflowStep.create({
+      trigger_id: trigger.id!,
+      name: "first_step",
+      next_step: "second_step",
+      action_name: "run_js_code",
+      initial_step: true,
+      configuration: { code: firstCode },
+    });
+    await WorkflowStep.create({
+      trigger_id: trigger.id!,
+      name: "second_step",
+      next_step: "",
+      action_name: "run_js_code",
+      initial_step: false,
+      configuration: { code: `return {b: 1}` },
+    });
+    return trigger;
+  };
+
+  it("stops a running run when its current step is complete", async () => {
+    const user = await getUser();
+    const trigger = await twoStepWorkflow(
+      "stoprunningwf",
+      `await sleep(500); return {a: 1}`
+    );
+    const run = await WorkflowRun.create({ trigger_id: trigger.id! });
+    const running = run.run({ user });
+
+    // stop it from another copy, as the runs list does, while step one sleeps
+    let copy = await WorkflowRun.findOne({ id: run.id });
+    for (let i = 0; i < 50 && copy.status !== "Running"; i++) {
+      await sleep(10);
+      copy = await WorkflowRun.findOne({ id: run.id });
+    }
+    expect(copy.status).toBe("Running");
+    await copy.stop();
+    expect(copy.status).toBe("Running");
+    expect(copy.stop_requested).toBe(true);
+
+    await running;
+    const stopped = await WorkflowRun.findOne({ id: run.id });
+    expect(stopped.status).toBe("Stopped");
+    expect(stopped.context).toStrictEqual({ a: 1 });
+    expect(stopped.current_step_name).toBe("second_step");
+    expect(stopped.stop_requested).toBe(false);
+
+    // a stopped run does not carry on by itself
+    await stopped.run({ user });
+    expect(stopped.status).toBe("Stopped");
+    expect(stopped.context.b).toBe(undefined);
+
+    await stopped.prepareRestart();
+    expect(stopped.status).toBe("Running");
+    await stopped.run({ user });
+    expect(stopped.status).toBe("Finished");
+    expect(stopped.context).toStrictEqual({ a: 1, b: 1 });
+  });
+
+  it("stops a waiting run at once and restarts it waiting", async () => {
+    const user = await getUser();
+    const trigger = await Trigger.create({
+      action: "Workflow",
+      when_trigger: "Never",
+      name: "stopwaitingwf",
+    });
+    await WorkflowStep.create({
+      trigger_id: trigger.id!,
+      name: "ask",
+      next_step: "after_form",
+      action_name: "UserForm",
+      initial_step: true,
+      configuration: {
+        form_header: "",
+        user_id_expression: "",
+        user_form_questions: [
+          { label: "What is your name", qtype: "Free text", var_name: "name" },
+        ],
+      },
+    });
+    await WorkflowStep.create({
+      trigger_id: trigger.id!,
+      name: "after_form",
+      next_step: "",
+      action_name: "run_js_code",
+      initial_step: false,
+      configuration: { code: `return {done: 1}` },
+    });
+    const run = await WorkflowRun.create({ trigger_id: trigger.id! });
+    await run.run({ user });
+    expect(run.status).toBe("Waiting");
+
+    await run.stop();
+    const stopped = await WorkflowRun.findOne({ id: run.id });
+    expect(stopped.status).toBe("Stopped");
+    expect(stopped.wait_info).toStrictEqual({
+      form: true,
+      user_id: 1,
+      stopped_from: "Waiting",
+    });
+
+    await stopped.prepareRestart();
+    expect(stopped.status).toBe("Waiting");
+    expect(stopped.wait_info).toStrictEqual({ form: true, user_id: 1 });
+    expect(stopped.stop_requested).toBe(false);
+
+    // still waiting for the form, which can then be filled as before
+    await stopped.run({ user });
+    expect(stopped.status).toBe("Waiting");
+    await stopped.provide_form_input({ name: "Tom" });
+    await stopped.run({ user });
+    expect(stopped.status).toBe("Finished");
+    expect(stopped.context).toStrictEqual({ name: "Tom", done: 1 });
+  });
+
+  it("stops a copy of a waiting run held in memory", async () => {
+    const user = await getUser();
+    const trigger = await Trigger.create({
+      action: "Workflow",
+      when_trigger: "Never",
+      name: "stoptickwf",
+    });
+    await WorkflowStep.create({
+      trigger_id: trigger.id!,
+      name: "tick",
+      next_step: "after_tick",
+      action_name: "WaitNextTick",
+      initial_step: true,
+      configuration: {},
+    });
+    await WorkflowStep.create({
+      trigger_id: trigger.id!,
+      name: "after_tick",
+      next_step: "",
+      action_name: "run_js_code",
+      initial_step: false,
+      configuration: { code: `return {done: 1}` },
+    });
+    const run = await WorkflowRun.create({ trigger_id: trigger.id! });
+    await run.run({ user });
+    expect(run.status).toBe("Waiting");
+
+    const copy = await WorkflowRun.findOne({ id: run.id });
+    await copy.stop();
+    // the first object still says Waiting and carries on, as a timer would
+    await run.run({ user });
+    expect(run.status).toBe("Stopped");
+    expect(run.context.done).toBe(undefined);
+    expect(run.stop_requested).toBe(false);
+
+    const stopped = await WorkflowRun.findOne({ id: run.id });
+    expect(stopped.status).toBe("Stopped");
+    await stopped.prepareRestart();
+    expect(stopped.status).toBe("Waiting");
+    await stopped.run({ user });
+    expect(stopped.status).toBe("Finished");
+    expect(stopped.context.done).toBe(1);
+  });
+
+  it("reruns a finished run as a new run", async () => {
+    const user = await getUser();
+    const trigger = await twoStepWorkflow("rerunwf", `return {a: 1}`);
+    const run = await WorkflowRun.create({
+      trigger_id: trigger.id!,
+      context: { start: 1 },
+      started_by: user.id,
+    });
+    await run.run({ user });
+    expect(run.status).toBe("Finished");
+
+    const rerun = await run.clone();
+    expect(rerun.id).not.toBe(run.id);
+    expect(rerun.status).toBe("Pending");
+    expect(rerun.started_by).toBe(user.id);
+    expect(rerun.current_step).toStrictEqual([]);
+    expect(rerun.context).toStrictEqual({ start: 1, a: 1, b: 1 });
+    await rerun.run({ user });
+    expect(rerun.status).toBe("Finished");
+
+    const original = await WorkflowRun.findOne({ id: run.id });
+    expect(original.status).toBe("Finished");
+    expect(original.context).toStrictEqual({ start: 1, a: 1, b: 1 });
+  });
+
+  it("resumes an errored run from the step that failed", async () => {
+    const user = await getUser();
+    const trigger = await Trigger.create({
+      action: "Workflow",
+      when_trigger: "Never",
+      name: "resumewf",
+    });
+    await WorkflowStep.create({
+      trigger_id: trigger.id!,
+      name: "first_step",
+      next_step: "flaky_step",
+      action_name: "run_js_code",
+      initial_step: true,
+      configuration: { code: `return {a: (context.a || 0) + 1}` },
+    });
+    await WorkflowStep.create({
+      trigger_id: trigger.id!,
+      name: "flaky_step",
+      next_step: "",
+      action_name: "run_js_code",
+      initial_step: false,
+      configuration: {
+        code: `if (!context.ok) throw new Error("not yet"); return {b: 1}`,
+      },
+    });
+    const run = await WorkflowRun.create({ trigger_id: trigger.id! });
+    await run.run({ user });
+    expect(run.status).toBe("Error");
+    expect(run.error).toBe("not yet");
+    expect(run.current_step_name).toBe("flaky_step");
+
+    // whatever made the step fail gets fixed
+    await run.update({ context: { ...run.context, ok: true } });
+    await run.prepareResume();
+    expect(run.status).toBe("Running");
+    expect(run.error).toBe(null);
+    await run.run({ user });
+    expect(run.status).toBe("Finished");
+    // the first step was not run again
+    expect(run.context).toStrictEqual({ a: 1, ok: true, b: 1 });
+  });
+
+  it("refuses actions that do not fit the status", async () => {
+    const trigger = Trigger.findOne({ name: "rerunwf" });
+    assertIsSet(trigger);
+    const run = await WorkflowRun.findOne({
+      trigger_id: trigger.id!,
+      status: "Finished",
+    });
+    await expect(run.stop()).rejects.toThrow(
+      "Cannot stop a workflow run that is Finished"
+    );
+    await expect(run.prepareRestart()).rejects.toThrow(
+      "Cannot restart a workflow run that is Finished"
+    );
+    await expect(run.prepareResume()).rejects.toThrow(
+      "Cannot resume a workflow run that is Finished"
+    );
+  });
+});

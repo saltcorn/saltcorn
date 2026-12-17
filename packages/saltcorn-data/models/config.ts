@@ -1535,6 +1535,13 @@ const configTypes: ConfigTypes = {
     excludeFromMobile: true,
     ephemeral: true,
   },
+  workflow_runs_to_stop: {
+    type: "hidden",
+    label: "Workflow runs to stop",
+    default: [],
+    excludeFromMobile: true,
+    ephemeral: true,
+  },
   prune_session_interval: {
     type: "Integer",
     label: "Prune session interval (seconds)",

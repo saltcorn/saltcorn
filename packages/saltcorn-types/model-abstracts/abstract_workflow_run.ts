@@ -15,6 +15,6 @@ export type WorkflowRunCfg = {
   started_by?: number;
   error?: string;
   session_id?: string;
-  status?: "Pending" | "Running" | "Finished" | "Waiting" | "Error";
+  status?: "Pending" | "Running" | "Finished" | "Waiting" | "Error" | "Stopped";
   current_step?: any[];
 };
