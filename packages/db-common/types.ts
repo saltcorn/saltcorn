@@ -205,6 +205,14 @@ export type DbExportsType = {
     required: boolean;
     defaultValue: any;
   }) => Promise<void>;
+  // set a column's default for rows inserted from now on, leaving existing
+  // rows as they are (optional: only postgres provides it)
+  setColumnDefault?: (params: {
+    qTable: string;
+    colName: string;
+    bareType: string;
+    defaultValue: any;
+  }) => Promise<void>;
   // whether an error is a "duplicate foreign key name" error (idempotent add)
   isDuplicateForeignKeyError: (e: any) => boolean;
   // misc dialect-specific SQL / behaviour:

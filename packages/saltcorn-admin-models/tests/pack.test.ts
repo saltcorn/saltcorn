@@ -888,21 +888,22 @@ describe("rls_enabled in packs", () => {
   });
 });
 
+const minimalPack = (tables: any[]): Pack => ({
+  tables,
+  views: [],
+  plugins: [],
+  pages: [],
+  page_groups: [],
+  roles: [],
+  library: [],
+  triggers: [],
+  tags: [],
+  models: [],
+  model_instances: [],
+});
+
 describe("system_rows tables in snapshots", () => {
   const tname = "sysrows_test_table";
-  const minimalPack = (tables: any[]): Pack => ({
-    tables,
-    views: [],
-    plugins: [],
-    pages: [],
-    page_groups: [],
-    roles: [],
-    library: [],
-    triggers: [],
-    tags: [],
-    models: [],
-    model_instances: [],
-  });
 
   afterAll(async () => {
     const t = Table.findOne({ name: tname });
@@ -972,5 +973,69 @@ describe("system_rows tables in snapshots", () => {
     });
     const tspec = snapPack.tables.find((tp: any) => tp.name === tname);
     expect(tspec.rows).toBeUndefined();
+  });
+});
+
+describe("users Key field with a default in a snapshot", () => {
+  const email = "new_store_user@example.com";
+
+  afterAll(async () => {
+    await db.deleteWhere("users", { email });
+    const field = Table.findOne({ name: "users" })?.getField("store");
+    if (field) await field.delete();
+    const stores = Table.findOne({ name: "stores" });
+    if (stores) await stores.delete();
+  });
+
+  it("restores without filling existing users with the default", async () => {
+    const stores = await Table.create("stores");
+    await Field.create({
+      table: stores,
+      name: "name",
+      label: "Name",
+      type: "String",
+    });
+    const storeId = await stores.insertRow({ name: "Main store" });
+    const users = Table.findOne({ name: "users" });
+    assertIsSet(users);
+    // users has rows, so a required field needs a default (as in the field wizard)
+    await Field.create({
+      table: users,
+      name: "store",
+      label: "Store",
+      type: "Key to stores",
+      required: true,
+      attributes: { default: storeId },
+    });
+    // round-trip through JSON as a downloaded snapshot would be
+    const tables = JSON.parse(
+      JSON.stringify([await table_pack("stores"), await table_pack("users")])
+    );
+
+    // a fresh install has users (the admin) but not the field or the stores table
+    await Table.findOne({ name: "users" })?.getField("store")?.delete();
+    await Table.findOne({ name: "stores" })?.delete();
+
+    await install_pack(minimalPack(tables), undefined, () => {});
+
+    const field = Table.findOne({ name: "users" })?.getField("store");
+    assertIsSet(field);
+    expect(field.attributes.default).toBe(storeId);
+    const rows = await db.select("users", {});
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.filter((r: any) => r.store !== null)).toEqual([]);
+  });
+
+  it("gives new users the default", async () => {
+    // backends without setColumnDefault keep the default in the field only
+    if (!db.setColumnDefault) return;
+    const field = Table.findOne({ name: "users" })?.getField("store");
+    assertIsSet(field);
+    const stores = Table.findOne({ name: "stores" });
+    assertIsSet(stores);
+    await stores.insertRow({ id: field.attributes.default, name: "Main store" });
+    await db.insert("users", { email, role_id: 80 });
+    const user = await db.selectOne("users", { email });
+    expect(user.store).toBe(field.attributes.default);
   });
 });

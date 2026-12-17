@@ -33,6 +33,7 @@ import type Plugin from "@saltcorn/data/models/plugin";
 import type { ViewPack } from "@saltcorn/types/model-abstracts/abstract_view";
 import type { PageGroupPack } from "@saltcorn/types/model-abstracts/abstract_page_group";
 import type { TablePack } from "@saltcorn/types/model-abstracts/abstract_table";
+import type { FieldCfg } from "@saltcorn/types/model-abstracts/abstract_field";
 import type { PluginPack } from "@saltcorn/types/model-abstracts/abstract_plugin";
 import type { LibraryPack } from "@saltcorn/types/model-abstracts/abstract_library";
 import type { TriggerPack } from "@saltcorn/types/model-abstracts/abstract_trigger";
@@ -639,6 +640,50 @@ const restore_system_rows = async (
 };
 
 /**
+ * Add a field from a pack to the users table, which already has rows (at
+ * least the admin). The field is never required, and a Key field's default
+ * only applies to new rows: filling the existing ones would point them to a
+ * row that a snapshot does not restore, failing the foreign key check
+ * @param table the users table
+ * @param field field from the pack
+ * @param bare_tables
+ */
+const create_users_field = async (
+  table: Table,
+  field: FieldCfg,
+  bare_tables: boolean
+): Promise<void> => {
+  const {
+    default: dflt,
+    default_expression,
+    ...attributes
+  } = field.attributes || {};
+  if (field.type !== "Key" || typeof dflt === "undefined") {
+    await Field.create({ table, ...field, required: false }, bare_tables);
+    return;
+  }
+  const newField = await Field.create(
+    { table, ...field, required: false, attributes },
+    bare_tables
+  );
+  // keep the default in the field settings...
+  newField.attributes = { ...field.attributes, ...newField.attributes };
+  await db.update(
+    "_sc_fields",
+    { attributes: newField.attributes },
+    newField.id
+  );
+  // ...and in the column, where the database can set it for new rows only
+  if (db.setColumnDefault)
+    await db.setColumnDefault({
+      qTable: `${db.getTenantSchemaPrefix()}"${table.name}"`,
+      colName: newField.name,
+      bareType: newField.sql_bare_type,
+      defaultValue: dflt,
+    });
+};
+
+/**
  * @param pack
  * @param name
  * @param loadAndSaveNewPlugin
@@ -753,11 +798,8 @@ const install_pack = async (
             exfield
           )
         ) {
-          if (_table.name === "users" && field.required)
-            await Field.create(
-              { table: _table, ...field, required: false },
-              bare_tables
-            );
+          if (_table.name === "users")
+            await create_users_field(_table, field, bare_tables);
           else await Field.create({ table: _table, ...field }, bare_tables);
         } else if (
           exfield &&
