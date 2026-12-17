@@ -548,6 +548,25 @@ const two_level_select = {
         options: relOpts,
       },
       {
+        name: "toplevel_where",
+        label: "Top level where",
+        type: "String",
+        help: {
+          topic: "Where formula",
+        },
+        sublabel:
+          "Limit options in the first dropdown. Uses fields of the top level field's table",
+      },
+      {
+        name: "where",
+        label: "Where",
+        type: "String",
+        help: {
+          topic: "Where formula",
+        },
+        sublabel: `Limit options in the second dropdown. Uses fields of ${field.reftable_name}`,
+      },
+      {
         name: "neutral_label",
         label: "Neutral label",
         type: "String",
