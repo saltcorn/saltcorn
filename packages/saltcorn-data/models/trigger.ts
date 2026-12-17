@@ -458,6 +458,21 @@ class Trigger implements AbstractTrigger {
 
     if (this.action === "Workflow") {
       const user = runargs?.user || runargs?.req?.user;
+      if (this.configuration?.reopen_waiting_run && runargs?.interactive) {
+        // reopen the user's paused run; from a row, only one started on that row
+        const pk_name = table?.pk_name || "id";
+        const row_id = runargs?.row?.[pk_name];
+        const waitingRun = await workflowRunMod.findWaitingForUser(
+          this.id!,
+          user,
+          row_id === undefined || row_id === null ? {} : { [pk_name]: row_id }
+        );
+        if (waitingRun)
+          return {
+            popup: `/actions/fill-workflow-form/${waitingRun.id}?resume=1`,
+            __wf_run_id: waitingRun.id,
+          };
+      }
       const wfrun = await workflowRunMod.create({
         trigger_id: this.id!,
         context: runargs?.row || undefined,
