@@ -382,6 +382,40 @@ const viewForm = async (req: Req, tableOptions: any, roles: any, pages: any, val
 };
 
 /**
+ * One line listing what uses a view by name, from View.inbound_references
+ * or View.rename, e.g. "Views: feed1. Pages: home", or "" if nothing does
+ * @param refs
+ * @param req
+ * @returns {string}
+ */
+const viewReferencesList = (
+  refs: {
+    views: string[];
+    pages: string[];
+    library: string[];
+    triggers: string[];
+    menu_items: string[];
+    settings: string[];
+  },
+  req: Req
+): string =>
+  (
+    [
+      [req.__("Views"), refs.views],
+      [req.__("Pages"), refs.pages],
+      [req.__("Library"), refs.library],
+      [req.__("Triggers"), refs.triggers],
+      [req.__("Menu items"), refs.menu_items],
+      [req.__("Settings"), refs.settings.map((s) => req.__(s))],
+    ] as Array<[string, string[]]>
+  )
+    .filter(([, names]) => names.length > 0)
+    .map(
+      ([label, names]) => `${label}: ${names.map((n) => text(n)).join(", ")}`
+    )
+    .join(". ");
+
+/**
  * @name get/edit/:viewname
  * @function
  * @memberof module:routes/viewedit~vieweditRouter
@@ -415,6 +449,22 @@ router.get(
     const pages = (await Page.find())!;
     const form = await viewForm(req, tableOptions, roles, pages, viewrow);
     const inbound_connected = await viewrow.inbound_connected_objects();
+    const referencesList = viewReferencesList(
+      await viewrow.inbound_references(),
+      req
+    );
+    const renameNote = referencesList
+      ? div(
+          { class: "alert alert-info", role: "alert" },
+          req.__("Renaming this view also updates what uses it by name."),
+          " ",
+          referencesList,
+          ". ",
+          req.__(
+            "Names typed into HTML, URLs, formulas or code are not updated."
+          )
+        )
+      : "";
     form.hidden("id");
     form.onChange = `saveAndContinue(this)`;
     res.sendWrap(req.__(`Edit view`), {
@@ -436,7 +486,7 @@ router.get(
             viewrow.viewtemplate,
             viewrow.table_name
           ),
-          contents: renderForm(form, req.csrfToken()),
+          contents: renameNote + renderForm(form, req.csrfToken()),
         },
         {
           type: "card",
@@ -582,7 +632,39 @@ router.post(
         }
         //const table = Table.findOne({ name: v.table_name })!;
         delete v.table_name;
+        let renameNote = "";
         if ((req.body || {}).id) {
+          const before = View.findOne({ id: +(req.body || {}).id });
+          if (before && before.name !== v.name) {
+            const { conflicts } = await before.rename_plan(v.name);
+            if (conflicts.length) {
+              const msg = req.__(
+                'The new name cannot contain "." or ":", because these refer to the view in a format that splits the name on them: %s',
+                conflicts.map((n) => text(n)).join(", ")
+              );
+              if (req.xhr) {
+                res.status(400).json({ error: msg });
+                return;
+              }
+              form.errors.name = msg;
+              form.hasErrors = true;
+              sendForm(form);
+              return;
+            }
+            const oldName = before.name;
+            // updates what uses the view by name, then the name itself
+            const referencesList = viewReferencesList(
+              await before.rename(v.name),
+              req
+            );
+            if (referencesList)
+              renameNote = req.__(
+                "View renamed from %s to %s. Also updated: %s",
+                text(oldName),
+                text(v.name),
+                referencesList
+              );
+          }
           await View.update(v, +(req.body || {}).id);
         } else {
           if (vt.initial_config) v.configuration = await vt.initial_config(v);
@@ -596,14 +678,26 @@ router.post(
           entity_type: "View",
           entity_name: v.name,
         });
-        if (req.xhr) res.json({ success: "ok" });
-        else
+        if (req.xhr)
+          res.json({
+            success: "ok",
+            ...(renameNote
+              ? {
+                  notify: renameNote,
+                  notify_type: "success",
+                  toast_title: req.__("View renamed"),
+                }
+              : {}),
+          });
+        else {
+          if (renameNote) req.flash("success", renameNote);
           res.redirect(
             addOnDoneRedirect(
               `/viewedit/config/${encodeURIComponent(v.name)}`,
               req
             )
           );
+        }
       }
     } else {
       sendForm(form);
