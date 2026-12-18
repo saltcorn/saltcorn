@@ -494,8 +494,13 @@ class File {
       results.push(dirFile);
     }
 
+    // resize-cache objects are hidden, like on disk (and not worth a HEAD request each)
     const headResults = await Promise.all(
-      files.map((obj) => headS3Object(obj.relativePath))
+      files
+        .filter(
+          (obj) => !posix.basename(obj.relativePath).startsWith("_resized_")
+        )
+        .map((obj) => headS3Object(obj.relativePath))
     );
     for (const head of headResults) {
       if (!head) continue;
@@ -668,6 +673,10 @@ class File {
    */
   static async findOne(where: Where | string): Promise<File | null> {
     if (typeof where === "string") {
+      // resize-cache files have no permissions of their own (they would default
+      // to public); they are only served through /files/resize, which checks the original
+      if (where.split(/[\\/]/).some((part) => part.startsWith("_resized_")))
+        return null;
       const state = getState()!;
       const useS3 = isS3StorageEnabled();
       //legacy serving ids

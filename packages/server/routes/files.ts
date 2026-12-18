@@ -491,8 +491,30 @@ router.get(
       file &&
       (role <= file.min_role_read || (user_id && user_id === file.user_id))
     ) {
+      const cacheability = file.min_role_read === 100 ? "public" : "private";
+      const width = strictParseInt(width_str);
+      const height =
+        height_str && height_str !== "0" ? strictParseInt(height_str) : null;
       if (file.s3_store) {
-        await s3storage.redirectToObject(file, res, false);
+        const resized = width
+          ? await s3storage
+              .resizeObject(file, width, height)
+              .catch((e: any) => {
+                getState()!.log(
+                  2,
+                  `S3 resize failed for ${file.location}: ${e.message || e}`
+                );
+                return null;
+              })
+          : null;
+        // not an image, no width, or resize failed: serve the original
+        if (!resized) {
+          await s3storage.redirectToObject(file, res, false);
+          return;
+        }
+        res.type(resized.mimetype);
+        res.set("Cache-Control", `${cacheability}, max-age=86400`);
+        res.sendFile(resized.location, { dotfiles: "allow" });
         return;
       }
       if (
@@ -503,11 +525,7 @@ router.get(
         res.type("text/plain");
       else res.type(file.mimetype);
 
-      const cacheability = file.min_role_read === 100 ? "public" : "private";
       res.set("Cache-Control", `${cacheability}, max-age=86400`);
-      const width = strictParseInt(width_str);
-      const height =
-        height_str && height_str !== "0" ? strictParseInt(height_str) : null;
       if (
         file.mimetype === "image/svg+xml" ||
         file.mimetype === "application/mathml+xml"
