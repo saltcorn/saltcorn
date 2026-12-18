@@ -640,6 +640,34 @@ describe("calculated field dependencies", () => {
     expect(row1!.xp1s).toBe(11);
     expect(row1!.xp2ns).toBe(12);
   });
+  it("computes stored formulas that read each other in dependency order", async () => {
+    const table = await Table.create("withcalcchain");
+    await Field.create({ table, label: "base", type: "Float" });
+    // each step reads the one before it
+    for (const [label, expression] of [
+      ["step1", "base+1"],
+      ["step2", "step1*2"],
+      ["step3", "step2+3"],
+    ])
+      await Field.create({
+        table,
+        label,
+        type: "Float",
+        calculated: true,
+        stored: true,
+        expression,
+      });
+    const id = await table.insertRow({ base: 1 });
+    const row = await table.getRow({ id });
+    expect(row!.step1).toBe(2);
+    expect(row!.step2).toBe(4);
+    expect(row!.step3).toBe(7);
+    await table.updateRow({ base: 10 }, id);
+    const row1 = await table.getRow({ id });
+    expect(row1!.step1).toBe(11);
+    expect(row1!.step2).toBe(22);
+    expect(row1!.step3).toBe(25);
+  });
 });
 
 describe("single half-h joinfields in stored calculated fields", () => {
