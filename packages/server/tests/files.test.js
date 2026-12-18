@@ -639,3 +639,121 @@ describe("visible_entries test", () => {
     expect(resp.body.files).toBeDefined();
   });
 });
+
+describe("uploaded files cannot run script on the Saltcorn origin", () => {
+  const xhtml = `<html xmlns="http://www.w3.org/1999/xhtml"><body><script>alert(1)</script></body></html>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`;
+  const contents = {
+    "xss.html": xhtml,
+    "xss.xhtml": xhtml,
+    "xss.svg": svg,
+    "xss.xml": xhtml,
+    "xss.xsl": xhtml,
+    "xss.rss": xhtml,
+    "xss.js": "alert(1)",
+    "xss.pdf": "%PDF-1.4",
+  };
+  const routes = ["/files/serve/", "/files/resize/0/0/", "/api/serve-files/"];
+  const bodyOf = (res) => res.text ?? Buffer.from(res.body).toString();
+
+  // owned by user 1, the admin
+  beforeAll(async () => {
+    for (const [name, content] of Object.entries(contents))
+      await createTestFile("/", name, "text/plain", content, 80);
+  });
+
+  for (const route of [...routes, "/files/resize/100/0/"]) {
+    for (const name of [
+      "xss.html",
+      "xss.xhtml",
+      "xss.xml",
+      "xss.xsl",
+      "xss.rss",
+    ])
+      it(`serves ${route}${name} as plain text`, async () => {
+        const app = await getApp({ disableCsrf: true });
+        const res = await request(app)
+          .get(route + name)
+          .set("Cookie", await getStaffLoginCookie());
+        expect(res.status).toBe(200);
+        expect(res.headers["content-type"]).toMatch(/^text\/plain/);
+        expect(res.headers["x-content-type-options"]).toBe("nosniff");
+      });
+
+    it(`sanitizes and sandboxes ${route}xss.svg`, async () => {
+      const app = await getApp({ disableCsrf: true });
+      const res = await request(app)
+        .get(route + "xss.svg")
+        .set("Cookie", await getStaffLoginCookie());
+      expect(res.status).toBe(200);
+      expect(res.headers["content-type"]).toMatch(/^image\/svg\+xml/);
+      expect(res.headers["content-security-policy"]).toBe("sandbox");
+      expect(bodyOf(res)).toContain("<svg");
+      expect(bodyOf(res)).not.toContain("<script");
+    });
+  }
+
+  for (const route of routes) {
+    it(`renders own html in an opaque origin on ${route}`, async () => {
+      const app = await getApp({ disableCsrf: true });
+      const res = await request(app)
+        .get(route + "xss.html")
+        .set("Cookie", await getAdminLoginCookie());
+      expect(res.headers["content-type"]).toMatch(/^text\/html/);
+      expect(res.headers["content-security-policy"]).toMatch(/^sandbox /);
+      expect(res.headers["content-security-policy"]).not.toContain(
+        "allow-same-origin"
+      );
+    });
+
+    it(`does not render own xml on ${route}`, async () => {
+      const app = await getApp({ disableCsrf: true });
+      const res = await request(app)
+        .get(route + "xss.xml")
+        .set("Cookie", await getAdminLoginCookie());
+      expect(res.headers["content-type"]).toMatch(/^text\/plain/);
+    });
+
+    it(`sandboxes other types but not pdf on ${route}`, async () => {
+      const app = await getApp({ disableCsrf: true });
+      const loginCookie = await getStaffLoginCookie();
+      const js = await request(app)
+        .get(route + "xss.js")
+        .set("Cookie", loginCookie);
+      expect(js.headers["content-type"]).toMatch(/javascript/);
+      expect(js.headers["content-security-policy"]).toBe("sandbox");
+      const pdf = await request(app)
+        .get(route + "xss.pdf")
+        .set("Cookie", loginCookie);
+      expect(pdf.headers["content-type"]).toMatch(/^application\/pdf/);
+      expect(pdf.headers["content-security-policy"]).toBe(undefined);
+    });
+
+    it(`respects file_serve_html on ${route}`, async () => {
+      await getState().setConfig("file_serve_html", true);
+      try {
+        const app = await getApp({ disableCsrf: true });
+        const res = await request(app)
+          .get(route + "xss.html")
+          .set("Cookie", await getStaffLoginCookie());
+        expect(res.headers["content-type"]).toMatch(/^text\/html/);
+      } finally {
+        await getState().setConfig("file_serve_html", false);
+      }
+    });
+  }
+
+  it("keeps the configured Content-Security-Policy", async () => {
+    await getState().setConfig("content_security_policy", "Enabled");
+    try {
+      const app = await getApp({ disableCsrf: true });
+      const res = await request(app)
+        .get("/files/serve/xss.svg")
+        .set("Cookie", await getStaffLoginCookie());
+      expect(res.headers["content-security-policy"]).toContain("default-src");
+      expect(res.headers["content-security-policy"]).toMatch(/;sandbox$/);
+    } finally {
+      await getState().setConfig("content_security_policy", "Disabled");
+    }
+  });
+});

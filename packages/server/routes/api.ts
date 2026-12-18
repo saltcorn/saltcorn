@@ -33,6 +33,7 @@ import File from "@saltcorn/data/models/file";
 import passport from "passport";
 import path from "path";
 import s3storage from "../s3storage.js";
+import { serveStoredFile } from "./serve_file.js";
 import { getSafeSaltcornCmd } from "@saltcorn/data/utils";
 import { spawn } from "child_process";
 import { tmpdir } from "os";
@@ -262,12 +263,7 @@ router.get(
             await s3storage.redirectToObject(file, res, false);
             return;
           }
-          res.type(file.mimetype);
-          const cacheability =
-            file.min_role_read === 100 ? "public" : "private";
-          const maxAge = getState()!.getConfig("files_cache_maxage", 86400);
-          res.set("Cache-Control", `${cacheability}, max-age=${maxAge}`);
-          res.sendFile(file.location, { dotfiles: "allow" });
+          await serveStoredFile(file, res, user_id);
         } else {
           res.status(404).json({ error: req.__("Not found") });
         }
