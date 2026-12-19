@@ -156,10 +156,13 @@ class Test:
         assert resp.json()["success"]["filename"] == name
 
     @staticmethod
-    def fetch(sess, path):
+    def fetch(sess, path, headers=None):
         # the raw response, SaltcornSession.get does not keep the headers
         return sess.session.get(
-            urljoin(sess.base_url, path), allow_redirects=False, timeout=30
+            urljoin(sess.base_url, path),
+            headers=headers,
+            allow_redirects=False,
+            timeout=30,
         )
 
     # preconditions, without them the tests below would prove nothing
@@ -182,6 +185,16 @@ class Test:
         resp = self.fetch(self.public, f"{route}public_{name}")
         assert resp.status_code == 200
         assert not can_run_script_as_saltcorn(resp), dict(resp.headers)
+
+    # A browser may have cached the file from a version without protections. A 304
+    # updates the stored policy but not the type, so it has to contain the sandbox
+    @pytest.mark.parametrize("name", ["xss.html", "xss.xhtml", "xss.xml", "xss.rss"])
+    @pytest.mark.parametrize("route", ROUTES)
+    def test_cached_attacker_file(self, route, name):
+        etag = self.fetch(self.admin, route + name).headers["ETag"]
+        resp = self.fetch(self.admin, route + name, {"If-None-Match": etag})
+        assert resp.status_code == 304
+        assert sandbox_flags(resp) == set()
 
     @pytest.mark.parametrize("route", ROUTES)
     def test_svg_is_sanitized(self, route):
@@ -218,3 +231,17 @@ class Test:
     @pytest.mark.parametrize("route", ROUTES)
     def test_private_file_is_not_public(self, route, name):
         assert self.fetch(self.public, route + name).status_code == 404
+
+    @pytest.mark.parametrize("route", ROUTES)
+    def test_xml_can_be_used_as_data(self, route):
+        resp = self.fetch(self.admin, route + "xss.xml")
+        assert content_type(resp) == "application/xml"
+        assert resp.text == XHTML
+
+    @pytest.mark.parametrize("route", ROUTES)
+    def test_unreadable_svg_is_answered(self, route):
+        # a folder can't be read as a file. fetch fails if there is no answer
+        os.makedirs(
+            os.path.join(self.file_store, "public", "folder.svg"), exist_ok=True
+        )
+        assert self.fetch(self.admin, route + "folder.svg").status_code >= 400

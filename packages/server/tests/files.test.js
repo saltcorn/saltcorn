@@ -663,13 +663,7 @@ describe("uploaded files cannot run script on the Saltcorn origin", () => {
   });
 
   for (const route of [...routes, "/files/resize/100/0/"]) {
-    for (const name of [
-      "xss.html",
-      "xss.xhtml",
-      "xss.xml",
-      "xss.xsl",
-      "xss.rss",
-    ])
+    for (const name of ["xss.html", "xss.xhtml"])
       it(`serves ${route}${name} as plain text`, async () => {
         const app = await getApp({ disableCsrf: true });
         const res = await request(app)
@@ -678,6 +672,37 @@ describe("uploaded files cannot run script on the Saltcorn origin", () => {
         expect(res.status).toBe(200);
         expect(res.headers["content-type"]).toMatch(/^text\/plain/);
         expect(res.headers["x-content-type-options"]).toBe("nosniff");
+        expect(res.headers["content-security-policy"]).toBe("sandbox");
+      });
+
+    for (const name of ["xss.xml", "xss.xsl", "xss.rss"])
+      it(`serves ${route}${name} as sandboxed xml`, async () => {
+        const app = await getApp({ disableCsrf: true });
+        const res = await request(app)
+          .get(route + name)
+          .set("Cookie", await getStaffLoginCookie());
+        expect(res.status).toBe(200);
+        expect(res.headers["content-type"]).toMatch(
+          /^application\/(rss\+)?xml/
+        );
+        expect(res.headers["content-security-policy"]).toBe("sandbox");
+      });
+
+    for (const name of ["xss.html", "xss.xml"])
+      it(`sandboxes ${route}${name} if already cached`, async () => {
+        const app = await getApp({ disableCsrf: true });
+        const loginCookie = await getStaffLoginCookie();
+        const { headers } = await request(app)
+          .get(route + name)
+          .set("Cookie", loginCookie);
+        const res = await request(app)
+          .get(route + name)
+          .set("Cookie", loginCookie)
+          // fetch defaults to no-cache here, which rules out a 304
+          .set("Cache-Control", "max-age=0")
+          .set("If-None-Match", headers.etag);
+        expect(res.status).toBe(304);
+        expect(res.headers["content-security-policy"]).toBe("sandbox");
       });
 
     it(`sanitizes and sandboxes ${route}xss.svg`, async () => {
@@ -706,22 +731,22 @@ describe("uploaded files cannot run script on the Saltcorn origin", () => {
       );
     });
 
-    it(`does not render own xml on ${route}`, async () => {
+    it(`does not run script in own xml on ${route}`, async () => {
       const app = await getApp({ disableCsrf: true });
       const res = await request(app)
         .get(route + "xss.xml")
         .set("Cookie", await getAdminLoginCookie());
-      expect(res.headers["content-type"]).toMatch(/^text\/plain/);
+      expect(res.headers["content-security-policy"]).toBe("sandbox");
     });
 
-    it(`sandboxes other types but not pdf on ${route}`, async () => {
+    it(`does not sandbox js and pdf on ${route}`, async () => {
       const app = await getApp({ disableCsrf: true });
       const loginCookie = await getStaffLoginCookie();
       const js = await request(app)
         .get(route + "xss.js")
         .set("Cookie", loginCookie);
       expect(js.headers["content-type"]).toMatch(/javascript/);
-      expect(js.headers["content-security-policy"]).toBe("sandbox");
+      expect(js.headers["content-security-policy"]).toBe(undefined);
       const pdf = await request(app)
         .get(route + "xss.pdf")
         .set("Cookie", loginCookie);
@@ -742,6 +767,44 @@ describe("uploaded files cannot run script on the Saltcorn origin", () => {
       }
     });
   }
+
+  it("sandboxes xml based image types other than svg", async () => {
+    // no file extension has such a type at the moment
+    const nameToMimeType = File.nameToMimeType;
+    File.nameToMimeType = (name) =>
+      name === "xss.xml" ? "image/foo+xml" : nameToMimeType.call(File, name);
+    try {
+      const app = await getApp({ disableCsrf: true });
+      const loginCookie = await getStaffLoginCookie();
+      for (const route of routes) {
+        const res = await request(app)
+          .get(route + "xss.xml")
+          .set("Cookie", loginCookie);
+        expect(res.status).toBe(200);
+        expect(res.headers["content-type"]).toMatch(/^image\/foo\+xml/);
+        expect(res.headers["content-security-policy"]).toBe("sandbox");
+      }
+    } finally {
+      File.nameToMimeType = nameToMimeType;
+    }
+  });
+
+  it("answers if an svg cannot be read", async () => {
+    await File.new_folder("folder.svg");
+    const app = await getApp({ disableCsrf: true });
+    const loginCookie = await getAdminLoginCookie();
+    for (const route of routes) {
+      const res = await Promise.race([
+        request(app)
+          .get(route + "folder.svg")
+          .set("Cookie", loginCookie),
+        new Promise((resolve) =>
+          setTimeout(() => resolve({ status: "no answer" }), 5000)
+        ),
+      ]);
+      expect(res.status).toBe(500);
+    }
+  });
 
   it("keeps the configured Content-Security-Policy", async () => {
     await getState().setConfig("content_security_policy", "Enabled");

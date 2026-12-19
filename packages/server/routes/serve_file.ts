@@ -19,18 +19,20 @@ import { Res } from "@saltcorn/types/base_types";
 const htmlTypes = ["text/html", "application/xhtml+xml"];
 const sanitizedTypes = ["image/svg+xml", "application/mathml+xml"];
 
-// any XML document can contain XHTML or SVG script elements
-const isXml = (mimetype: string): boolean =>
-  mimetype === "application/xml" ||
-  mimetype === "text/xml" ||
-  mimetype.endsWith("+xml");
-
-// Types browsers never run script from. PDF has to be here: the built-in
-// viewer of Chrome does not work in a sandboxed document
+// Types browsers never run script from when opened as a document. Everything
+// else is sandboxed, including XML: it can contain XHTML or SVG script elements.
+// PDF has to be here: the built-in viewer of Chrome does not work in a sandboxed
+// document. JavaScript is shown as text when opened, and the CSP specification
+// does not allow sandboxed responses as web workers.
 const isInert = (mimetype: string): boolean =>
-  /^(image|audio|video|font)\//.test(mimetype) ||
-  mimetype === "text/plain" ||
-  mimetype === "application/pdf";
+  (/^(image|audio|video|font)\//.test(mimetype) &&
+    !mimetype.endsWith("+xml")) ||
+  [
+    "text/plain",
+    "application/pdf",
+    "application/javascript",
+    "text/javascript",
+  ].includes(mimetype);
 
 // keep a policy already set by helmet, if enabled
 const setSandbox = (res: Res, allow: string = ""): void => {
@@ -88,9 +90,13 @@ export const serveStoredFile = async (
         res,
         "allow-scripts allow-forms allow-popups allow-modals allow-downloads"
       );
-    } else res.type("text/plain");
-  } else if (isXml(mimetype)) res.type("text/plain");
-  else {
+    } else {
+      // The sandbox is for browsers that cached the file as html from an older
+      // version: a 304 response updates the policy, but not the type
+      res.type("text/plain");
+      setSandbox(res);
+    }
+  } else {
     res.type(mimetype);
     if (!isInert(mimetype)) setSandbox(res);
   }
