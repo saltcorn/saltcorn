@@ -1201,6 +1201,48 @@ describe("Simple aggregations in stored calculated fields", () => {
     await books.deleteRows({ id: bid });
   });
 });
+describe("chained aggregations in stored calculated fields", () => {
+  it("updates every level of a chain of sums", async () => {
+    const N = 5;
+    const lvl = (k: number) => Table.findOne({ name: `chainlvl${k}` })!;
+    for (let k = N - 1; k >= 0; k--) {
+      const table = await Table.create(`chainlvl${k}`);
+      if (k < N - 1)
+        await Field.create({
+          table,
+          label: "parent",
+          type: `Key to chainlvl${k + 1}`,
+        });
+      if (k === 0) await Field.create({ table, label: "s", type: "Float" });
+    }
+    for (let k = 1; k < N; k++)
+      await Field.create({
+        table: lvl(k),
+        label: "s",
+        type: "Float",
+        calculated: true,
+        stored: true,
+        expression: "__aggregation",
+        attributes: {
+          aggregate: "Sum",
+          aggwhere: "",
+          agg_field: "s@Float",
+          agg_relation: `chainlvl${k - 1}.parent`,
+          table: `chainlvl${k - 1}`,
+          ref: "parent",
+        },
+      });
+    const ids: any[] = [];
+    for (let k = N - 1; k >= 0; k--)
+      ids[k] = await lvl(k).insertRow(
+        k === N - 1 ? {} : { parent: ids[k + 1], ...(k === 0 ? { s: 1 } : {}) }
+      );
+    const topS = async () => (await lvl(N - 1).getRow({ id: ids[N - 1] }))?.s;
+    expect(await topS()).toBe(1);
+    await lvl(0).updateRow({ s: 5 }, ids[0]);
+    expect(await topS()).toBe(5);
+  });
+});
 describe("Sum-where aggregations in stored calculated fields", () => {
   it("creates and updates sum field", async () => {
     const publisher = Table.findOne({ name: "publisher" })!;
