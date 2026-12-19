@@ -1213,6 +1213,8 @@ describe("chained aggregations in stored calculated fields", () => {
           label: "parent",
           type: `Key to chainlvl${k + 1}`,
         });
+      // the top level needs a plain field: SQLite cannot insert an empty row
+      else await Field.create({ table, label: "name", type: "String" });
       if (k === 0) await Field.create({ table, label: "s", type: "Float" });
     }
     for (let k = 1; k < N; k++)
@@ -1235,7 +1237,9 @@ describe("chained aggregations in stored calculated fields", () => {
     const ids: any[] = [];
     for (let k = N - 1; k >= 0; k--)
       ids[k] = await lvl(k).insertRow(
-        k === N - 1 ? {} : { parent: ids[k + 1], ...(k === 0 ? { s: 1 } : {}) }
+        k === N - 1
+          ? { name: "top" }
+          : { parent: ids[k + 1], ...(k === 0 ? { s: 1 } : {}) }
       );
     const topS = async () => (await lvl(N - 1).getRow({ id: ids[N - 1] }))?.s;
     expect(await topS()).toBe(1);
