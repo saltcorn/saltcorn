@@ -640,6 +640,34 @@ describe("calculated field dependencies", () => {
     expect(row1!.xp1s).toBe(11);
     expect(row1!.xp2ns).toBe(12);
   });
+  it("computes stored formulas that read each other in dependency order", async () => {
+    const table = await Table.create("withcalcchain");
+    await Field.create({ table, label: "base", type: "Float" });
+    // each step reads the one before it
+    for (const [label, expression] of [
+      ["step1", "base+1"],
+      ["step2", "step1*2"],
+      ["step3", "step2+3"],
+    ])
+      await Field.create({
+        table,
+        label,
+        type: "Float",
+        calculated: true,
+        stored: true,
+        expression,
+      });
+    const id = await table.insertRow({ base: 1 });
+    const row = await table.getRow({ id });
+    expect(row!.step1).toBe(2);
+    expect(row!.step2).toBe(4);
+    expect(row!.step3).toBe(7);
+    await table.updateRow({ base: 10 }, id);
+    const row1 = await table.getRow({ id });
+    expect(row1!.step1).toBe(11);
+    expect(row1!.step2).toBe(22);
+    expect(row1!.step3).toBe(25);
+  });
 });
 
 describe("single half-h joinfields in stored calculated fields", () => {
@@ -1171,6 +1199,52 @@ describe("Simple aggregations in stored calculated fields", () => {
     const hrow5 = await publisher.getRow({ id: 1 });
     expect(hrow5?.sum_of_pages).toBe(740);
     await books.deleteRows({ id: bid });
+  });
+});
+describe("chained aggregations in stored calculated fields", () => {
+  it("updates every level of a chain of sums", async () => {
+    const N = 5;
+    const lvl = (k: number) => Table.findOne({ name: `chainlvl${k}` })!;
+    for (let k = N - 1; k >= 0; k--) {
+      const table = await Table.create(`chainlvl${k}`);
+      if (k < N - 1)
+        await Field.create({
+          table,
+          label: "parent",
+          type: `Key to chainlvl${k + 1}`,
+        });
+      // the top level needs a plain field: SQLite cannot insert an empty row
+      else await Field.create({ table, label: "name", type: "String" });
+      if (k === 0) await Field.create({ table, label: "s", type: "Float" });
+    }
+    for (let k = 1; k < N; k++)
+      await Field.create({
+        table: lvl(k),
+        label: "s",
+        type: "Float",
+        calculated: true,
+        stored: true,
+        expression: "__aggregation",
+        attributes: {
+          aggregate: "Sum",
+          aggwhere: "",
+          agg_field: "s@Float",
+          agg_relation: `chainlvl${k - 1}.parent`,
+          table: `chainlvl${k - 1}`,
+          ref: "parent",
+        },
+      });
+    const ids: any[] = [];
+    for (let k = N - 1; k >= 0; k--)
+      ids[k] = await lvl(k).insertRow(
+        k === N - 1
+          ? { name: "top" }
+          : { parent: ids[k + 1], ...(k === 0 ? { s: 1 } : {}) }
+      );
+    const topS = async () => (await lvl(N - 1).getRow({ id: ids[N - 1] }))?.s;
+    expect(await topS()).toBe(1);
+    await lvl(0).updateRow({ s: 5 }, ids[0]);
+    expect(await topS()).toBe(5);
   });
 });
 describe("Sum-where aggregations in stored calculated fields", () => {
