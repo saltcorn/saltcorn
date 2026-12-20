@@ -7,8 +7,13 @@
 
 const OrigError = global.Error;
 
-function TrcError(msg) {
-  const err = new OrigError(msg);
+function TrcError(msg, ...rest) {
+  // pass on new.target so that subclasses keep their prototype (instanceof)
+  const err = Reflect.construct(
+    OrigError,
+    [msg, ...rest],
+    new.target || TrcError
+  );
   if (typeof msg === "string" && msg.startsWith("Expected ")) {
     console.log("[trc] " + (err.stack || msg));
   }
