@@ -54,6 +54,7 @@ import {
   link_view,
   displayType,
   run_action_column,
+  action_role_allowed,
   stateToQueryString,
   pathToState,
 } from "./plugin-helper.js";
@@ -1993,6 +1994,7 @@ const standardBlockDispatch = (
     action(segment: any) {
       if (segment.action_style === "on_page_load") {
         if (extra?.isPreview) return "";
+        if (!action_role_allowed(segment, req as Req)) return "";
         run_action_column({
           col: { ...segment },
           referrer: req?.get?.("Referrer"),

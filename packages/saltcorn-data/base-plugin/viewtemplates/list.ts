@@ -19,6 +19,7 @@ import {
   dollarizeObject,
   getSessionId,
   InvalidConfiguration,
+  NotAuthorized,
   isWeb,
 } from "../../utils.js";
 import {
@@ -79,6 +80,8 @@ import {
   calcrelViewOptions,
   readState,
   run_action_column,
+  action_role_allowed,
+  check_layout_role,
   add_free_variables_to_joinfields,
   pathToState,
   displayType,
@@ -641,6 +644,13 @@ const configuration_workflow = (req: Req) =>
             //legacy
             context.default_state._row_click_type = "Link";
           }
+          // lists saved before this setting existed have no restriction
+          if (
+            context.default_state &&
+            !context.default_state._row_click_min_role
+          )
+            context.default_state._row_click_min_role = 100;
+          const roles = await User.get_roles();
 
           const table_fields = table
             .getFields()
@@ -793,6 +803,15 @@ const configuration_workflow = (req: Req) =>
             type: "String",
             required: true,
             attributes: { options: triggerActions },
+            showIf: { _row_click_type: "Action" },
+          });
+          formfields.push({
+            name: "_row_click_min_role",
+            label: req.__("Minimum role"),
+            sublabel: req.__("User must have this role or higher to run the row click action"),
+            input_type: "select",
+            default: 100,
+            options: roles.map((r: GenObj) => ({ value: r.id, label: r.role })),
             showIf: { _row_click_type: "Action" },
           });
 
@@ -1406,7 +1425,13 @@ const run = async (
     } else
       page_opts.onRowSelect = (row: GenObj) =>
         `location.href='${fUrl(row, extraOpts.req.user)}'`;
-  } else if (default_state?._row_click_type === "Action") {
+  } else if (
+    default_state?._row_click_type === "Action" &&
+    action_role_allowed(
+      { minRole: default_state._row_click_min_role },
+      extraOpts.req
+    )
+  ) {
     page_opts.onRowSelect = (row: GenObj) => {
       const actionUrl = action_url(
         viewname,
@@ -1661,17 +1686,37 @@ const run_action = async (
 ) => {
   return await db.withTransaction(
     async () => {
-      const col = columns.find(
-        (c: GenObj, index: number) =>
-          c.type === "Action" &&
-          (c.rndid == body.rndid ||
-            (c.action_name === body.action_name &&
-              body.action_name &&
-              (body.column_index ? body.column_index === index : true)))
-      );
+      const is_named = (c: GenObj) =>
+        c.type === "Action" &&
+        body.action_name &&
+        c.action_name === body.action_name;
+      // an omitted rndid must not match columns which have no rndid
+      const col =
+        columns.find(
+          (c: GenObj) =>
+            c.type === "Action" && body.rndid && c.rndid === body.rndid
+        ) ||
+        columns.find(
+          (c: GenObj, index: number) =>
+            is_named(c) && body.column_index && +body.column_index === index
+        ) ||
+        columns.find(is_named);
       const table = Table.findOne({ id: table_id })!;
       const row = await getRowQuery(body[table.pk_name]);
-      if (!col && body.action_name === default_state?._row_click_action) {
+      // the row click action has its own minimum role, independent of the one on
+      // a button for the same action
+      const is_row_click =
+        default_state?._row_click_type === "Action" &&
+        body.action_name &&
+        body.action_name === default_state._row_click_action;
+      if (is_row_click && (!col || !action_role_allowed(col, req))) {
+        if (
+          !action_role_allowed(
+            { minRole: default_state._row_click_min_role },
+            req
+          )
+        )
+          throw new NotAuthorized("Not authorized");
         const trigger = Trigger.findOne({ name: body.action_name })!;
         const result = await trigger.runWithoutRow({
           row,
@@ -1683,6 +1728,16 @@ const run_action = async (
         });
         return { json: { success: "ok", ...(result || {}) } };
       }
+      if (!col) return { json: { error: "Action not found" } };
+      await check_layout_role(
+        layout,
+        (s) =>
+          s.type === "action" &&
+          (col.rndid
+            ? s.rndid === col.rndid
+            : !s.rndid && s.action_name === col.action_name),
+        req
+      );
       const state_action = getState()!.actions[col.action_name];
       col.configuration = col.configuration || {};
       if (state_action) {
@@ -1707,7 +1762,7 @@ const run_action = async (
       return { json: { success: "ok", ...(result || {}) } };
     },
     ((e: any) => {
-      Crash.create(e, req);
+      if (!(e instanceof NotAuthorized)) Crash.create(e, req);
       return { json: { error: e.message || e } };
     }) as any
   );
@@ -1962,6 +2017,8 @@ export default {
       _row_click_url_type,
       _row_click_type,
       _row_click_url_action,
+      _row_click_action,
+      _row_click_min_role,
       transpose,
       transpose_width,
       transpose_width_units,
