@@ -605,6 +605,49 @@ describe("sqlsanitize", () => {
   });
 });
 
+describe("full-text search on key fields", () => {
+  const evil = `id" from users)-- -`;
+  const keyField = (over = {}, attributes = {}) => ({
+    name: "owner",
+    is_fkey: true,
+    refname: "id",
+    reftable_name: "people",
+    attributes: { include_fts: true, summary_field: "name", ...attributes },
+    ...over,
+  });
+  const ftsWhere = (field, is_sqlite) =>
+    mkWhere(
+      { _fts: { fields: [field], table: "books", searchTerm: "foo" } },
+      is_sqlite
+    ).where;
+
+  for (const is_sqlite of [false, true]) {
+    const db_name = is_sqlite ? "sqlite" : "postgres";
+    it(`should search summary field on ${db_name}`, () => {
+      expect(ftsWhere(keyField(), is_sqlite)).toContain(
+        `coalesce((select "name" from "people" rt where rt."id"="books"."owner"),'')`
+      );
+    });
+    it(`should sanitize all identifiers on ${db_name}`, () => {
+      for (const field of [
+        keyField({}, { summary_field: evil }),
+        keyField({ name: evil }),
+        keyField({ refname: evil }),
+        keyField({ reftable_name: evil }),
+      ]) {
+        const where = ftsWhere(field, is_sqlite);
+        expect(where).toContain('"idfromusers"');
+        expect(where.includes("--")).toBe(false);
+      }
+    });
+    it(`should use key without summary field on ${db_name}`, () => {
+      expect(
+        ftsWhere(keyField({}, { summary_field: undefined }), is_sqlite)
+      ).toContain(`select "id" from "people"`);
+    });
+  }
+});
+
 describe("mkSelectOptions", () => {
   it("should empty on no arg", () => {
     expect(mkSelectOptions({})).toBe("");

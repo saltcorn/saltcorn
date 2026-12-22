@@ -945,3 +945,98 @@ describe("Click to edit save referenced row authorization", () => {
     expect(res.text).not.toContain(SECRET);
   });
 });
+
+describe("Field workflow with forged context", () => {
+  const evil = `id" from users)-- -`;
+  const evilRename = () =>
+    `x"; drop table ${db.getTenantSchemaPrefix()}"forged_victim"; --`;
+
+  beforeAll(async () => {
+    await Table.create("forged_victim");
+    await Field.create({
+      table: Table.findOne({ name: "books" }),
+      name: "forged_plain",
+      label: "forged_plain",
+      type: "String",
+    });
+  });
+
+  const victimRows = async () =>
+    await db.count("forged_victim").catch(() => "table dropped");
+
+  const postStep = async (stepName, context, body = "") => {
+    const loginCookie = await getAdminLoginCookie();
+    const app = await getApp({ disableCsrf: true });
+    const table = Table.findOne({ name: "books" });
+    const ctx = encodeURIComponent(
+      JSON.stringify({
+        table_id: table.id,
+        required: false,
+        is_unique: false,
+        calculated: false,
+        stored: false,
+        ...context,
+      })
+    );
+    await request(app)
+      .post("/field")
+      .set("Cookie", loginCookie)
+      .send(`stepName=${stepName}`)
+      .send(`contextEnc=${encodeURIComponent(ctx)}`)
+      .send(body)
+      .expect(toRedirect(`/table/${table.id}`));
+    return table.id;
+  };
+
+  const postSummary = async (context, summary_field) =>
+    await postStep(
+      "Summary",
+      { type: "Key to patients", ...context },
+      `summary_field=${encodeURIComponent(
+        summary_field
+      )}&include_fts=on&on_delete=Fail`
+    );
+
+  it("should reject unknown summary field", async () => {
+    const table_id = await postSummary(
+      { name: "forged1", label: "forged1" },
+      evil
+    );
+    expect((await Field.find({ table_id, name: "forged1" })).length).toBe(0);
+  });
+
+  it("should reject unsafe name on create", async () => {
+    const table_id = await postSummary({ name: evil, label: "forged2" }, "name");
+    expect((await Field.find({ table_id, label: "forged2" })).length).toBe(0);
+  });
+
+  it("should accept valid summary field", async () => {
+    const table_id = await postSummary(
+      { name: "forged3", label: "forged3" },
+      "name"
+    );
+    const [field] = await Field.find({ table_id, name: "forged3" });
+    expect(field.attributes.summary_field).toBe("name");
+    expect(field.attributes.include_fts).toBe(true);
+  });
+
+  it("should reject unsafe name on rename", async () => {
+    const field = await Field.findOne({ name: "forged_plain" });
+    await postStep("Attributes", {
+      id: field.id,
+      name: evilRename(),
+      label: "forged_plain",
+      type: "String",
+    });
+    expect(await victimRows()).toBe(0);
+    expect((await Field.findOne({ id: field.id })).name).toBe("forged_plain");
+  });
+
+  it("should sanitize name when renaming in the model", async () => {
+    const field = await Field.findOne({ label: "forged_plain" });
+    await field.update({ name: evilRename() });
+    expect(await victimRows()).toBe(0);
+    const { name } = await Field.findOne({ id: field.id });
+    expect(name).toBe(db.sqlsanitize(name));
+  });
+});

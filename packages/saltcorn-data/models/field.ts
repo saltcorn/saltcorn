@@ -667,9 +667,9 @@ class Field implements AbstractField {
         this!.table!.name
       )}_${sqlsanitize(
         this.name
-      )}_fkey" references ${schema}"${sqlsanitize(this.reftable_name)}" ("${
+      )}_fkey" references ${schema}"${sqlsanitize(this.reftable_name)}" ("${sqlsanitize(
         this.refname
-      }")${on_delete} DEFERRABLE`;
+      )}")${on_delete} DEFERRABLE`;
     } else if (this.type === "File") {
       return "text";
     } else if (this.type && instanceOfType(this.type) && this.type.sql_name) {
@@ -973,7 +973,7 @@ class Field implements AbstractField {
           new_field!.table!.name
         )}_${sqlsanitize(new_field.name)}_fkey" foreign key ("${sqlsanitize(
           new_field.name
-        )}") references ${schema}"${sqlsanitize(new_field.reftable_name)}"("${new_field.refname || "id"}")${
+        )}") references ${schema}"${sqlsanitize(new_field.reftable_name)}"("${sqlsanitize(new_field.refname || "id")}")${
           new_field.on_delete_sql
         }${db.fk_deferrable_clause}`
       );
@@ -1013,7 +1013,7 @@ class Field implements AbstractField {
           )}_fkey`,
           colName: sqlsanitize(new_field.name),
           qRefTable: `${schema}"${sqlsanitize(new_field!.reftable_name)}"`,
-          refCol: new_field!.refname,
+          refCol: sqlsanitize(new_field!.refname),
           onDelete: new_field.on_delete_sql,
         });
       }
@@ -1156,6 +1156,11 @@ class Field implements AbstractField {
     if (rename && !this.table?.name) {
       throw new Error("No table to rename in");
     }
+    if (rename) {
+      // keep the stored name identical to the name of the column
+      f.name = sqlsanitize(f.name);
+      if (v.name) v = { ...v, name: f.name };
+    }
 
     if (
       typeof v.is_unique !== "undefined" &&
@@ -1211,7 +1216,9 @@ class Field implements AbstractField {
       await db.query(
         `alter table ${schema}"${sqlsanitize(
           this.table!.name // ensured above
-        )}" rename column "${sqlsanitize(this.name)}" TO "${f.name}";`
+        )}" rename column "${sqlsanitize(this.name)}" TO "${sqlsanitize(
+          f.name
+        )}";`
       );
     }
     await db.update("_sc_fields", v, this.id);
@@ -1349,7 +1356,7 @@ class Field implements AbstractField {
         this.name
       )}_fkey" FOREIGN KEY ("${sqlsanitize(
         this.name
-      )}") references ${schema}"${sqlsanitize(this.reftable_name)}" ("${this.refname}")${
+      )}") references ${schema}"${sqlsanitize(this.reftable_name)}" ("${sqlsanitize(this.refname)}")${
         this.on_delete_sql
       }${db.fk_deferrable_clause}`;
       try {
