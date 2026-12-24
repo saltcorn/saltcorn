@@ -1024,3 +1024,56 @@ describe("clear all page", () => {
     expect(!!restore_res).toBe(false);
   });
 });
+
+describe("build-mobile-app/finished", () => {
+  const url = "/admin/build-mobile-app/finished";
+  const buildDirName = "build_1234567890";
+
+  const getFinished = async (query) => {
+    const app = await getApp({ disableCsrf: true });
+    const loginCookie = await getAdminLoginCookie();
+    return await request(app).get(`${url}?${query}`).set("Cookie", loginCookie);
+  };
+
+  beforeAll(async () => {
+    await File.new_folder(buildDirName, "/mobile_app");
+  });
+
+  itShouldRedirectUnauthToLogin(`${url}?out_dir_name=${buildDirName}`);
+
+  it("rejects invalid names the same way, existing directory or not", async () => {
+    for (const query of [
+      "out_dir_name=../../../../../../../../../../etc",
+      "out_dir_name=../../../../../../../../../../does_not_exist",
+      "out_dir_name=..",
+      `out_dir_name=${buildDirName}/..`,
+      "out_dir_name=other_dir",
+      "out_dir_name=",
+      `out_dir_name[]=${buildDirName}`,
+      "",
+    ]) {
+      const res = await getFinished(query);
+      expect(res.statusCode).toBe(400);
+      expect(res.body).toEqual({ error: "Invalid build directory name" });
+    }
+  });
+
+  it("polls a valid build directory", async () => {
+    const query = `out_dir_name=${buildDirName}`;
+    const before = await getFinished(query);
+    expect(before.statusCode).toBe(200);
+    expect(before.body).toEqual({ finished: false });
+
+    await File.from_contents(
+      "logs.txt",
+      "text/plain",
+      "done",
+      1,
+      1,
+      `/mobile_app/${buildDirName}`
+    );
+    const after = await getFinished(query);
+    expect(after.statusCode).toBe(200);
+    expect(after.body).toEqual({ finished: true });
+  });
+});
