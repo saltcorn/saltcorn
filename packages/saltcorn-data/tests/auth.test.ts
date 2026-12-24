@@ -2116,3 +2116,104 @@ describe("deleteRows ownership at the min_role_write boundary", () => {
     }
   });
 });
+
+describe("deleteRows with user group ownership", () => {
+  // user role (80) may read all rows but is above min_role_write (1), so only
+  // rows of their own group may be deleted. The formulas cannot be translated
+  // into a where clause (GHSA-q244-9422-wh27).
+  const roles = { min_role_read: 80, min_role_write: 1 };
+  let projects: Table;
+  let members: Table;
+  let tasks: Table;
+  let notes: Table;
+  let attacker: User;
+  let victim: User;
+
+  const mkProject = async (member: User) => {
+    const id = await projects.insertRow({ name: "project" });
+    // SQLite can reuse the id of a deleted project, drop stale memberships
+    await members.deleteRows({ project: id });
+    await members.insertRow({ user: member.id, project: id });
+    return id;
+  };
+
+  beforeAll(async () => {
+    const mkTable = async (
+      name: string,
+      keys: { [fieldName: string]: string },
+      ownership_formula?: string
+    ) => {
+      const tbl = await Table.create(name, roles);
+      await Field.create({ table: tbl, name: "name", type: "String" });
+      for (const [fieldName, refTable] of Object.entries(keys))
+        await Field.create({
+          table: tbl,
+          name: fieldName,
+          type: `Key to ${refTable}`,
+          attributes: { on_delete: "Cascade" },
+        });
+      if (ownership_formula) await tbl.update({ ownership_formula });
+      const t = Table.findOne({ name });
+      assertIsSet(t);
+      return t;
+    };
+    const groupIds = "user.DelGroupMembers_by_user.map(g=>g.project)";
+    await mkTable("DelGroupProjects", {});
+    members = await mkTable("DelGroupMembers", {
+      user: "users",
+      project: "DelGroupProjects",
+    });
+    const projTbl = Table.findOne({ name: "DelGroupProjects" });
+    assertIsSet(projTbl);
+    await projTbl.update({ ownership_formula: `${groupIds}.includes(id)` });
+    projects = Table.findOne({ name: "DelGroupProjects" })!;
+    tasks = await mkTable("DelGroupTasks", { project: "DelGroupProjects" });
+    notes = await mkTable(
+      "DelGroupNotes",
+      { task: "DelGroupTasks" },
+      `${groupIds}.includes(task?.project)`
+    );
+    attacker = (await User.findOne({ email: "user@foo.com" }))!;
+    victim = (await User.findOne({ email: "staff@foo.com" }))!;
+    expect(attacker.role_id).toBe(80);
+  });
+  afterAll(async () => {
+    for (const tbl of [notes, tasks, members, projects])
+      if (tbl) await tbl.delete();
+  });
+
+  it("only deletes rows of the user's own group", async () => {
+    const victimId = await mkProject(victim);
+    const ownId = await mkProject(attacker);
+    // user group memberships are loaded when the session user is built
+    const user = (await User.findForSession({ id: attacker.id })) as User;
+    // reading is allowed, updating is blocked
+    expect(
+      await projects.getRow({ id: victimId }, { forUser: user })
+    ).toBeTruthy();
+    expect(await projects.updateRow({ name: "x" }, victimId, user)).toBe(
+      "Not authorized"
+    );
+    await projects.deleteRows({ id: victimId }, user);
+    expect(await projects.getRow({ id: victimId })).toBeTruthy();
+    // unrestricted where only removes the user's own rows
+    await projects.deleteRows({}, user);
+    expect(await projects.getRow({ id: victimId })).toBeTruthy();
+    expect(await projects.getRow({ id: ownId })).toBe(null);
+  });
+
+  it("evaluates group formulas that use join fields", async () => {
+    const mkNote = async (member: User) => {
+      const project = await mkProject(member);
+      const task = await tasks.insertRow({ name: "task", project });
+      return await notes.insertRow({ name: "note", task });
+    };
+    const victimId = await mkNote(victim);
+    const ownId = await mkNote(attacker);
+    const user = (await User.findForSession({ id: attacker.id })) as User;
+    await notes.deleteRows({ id: victimId }, user);
+    expect(await notes.getRow({ id: victimId })).toBeTruthy();
+    await notes.deleteRows({ id: ownId }, user);
+    expect(await notes.getRow({ id: ownId })).toBe(null);
+  });
+});

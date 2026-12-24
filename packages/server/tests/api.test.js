@@ -15,6 +15,7 @@ import { tmpdir } from "os";
 import {
   getStaffLoginCookie,
   getAdminLoginCookie,
+  getUserLoginCookie,
   resetToFixtures,
   respondJsonWith,
   succeedJsonWith,
@@ -1523,6 +1524,103 @@ describe("API delete with ownership at the min_role_write boundary", () => {
     } finally {
       await t.delete();
     }
+  });
+});
+
+describe("API delete with user group ownership", () => {
+  // role 80 may read all rows but is above min_role_write (1), so only rows of
+  // the user's own group may be deleted (GHSA-q244-9422-wh27)
+  let projects;
+  let members;
+  let attacker;
+  let victim;
+
+  const mkProject = async (member) => {
+    const id = await projects.insertRow({ name: "project" });
+    // SQLite can reuse the id of a deleted project, drop stale memberships
+    await members.deleteRows({ project: id });
+    await members.insertRow({ user: member.id, project: id });
+    return id;
+  };
+
+  beforeAll(async () => {
+    const roles = { min_role_read: 80, min_role_write: 1 };
+    const ptbl = await Table.create("api_del_projects", roles);
+    await Field.create({ table: ptbl, name: "name", type: "String" });
+    const mtbl = await Table.create("api_del_members", roles);
+    await Field.create({ table: mtbl, name: "user", type: "Key to users" });
+    await Field.create({
+      table: mtbl,
+      name: "project",
+      type: "Key to api_del_projects",
+      attributes: { on_delete: "Cascade" },
+    });
+    await ptbl.update({
+      ownership_formula:
+        "user.api_del_members_by_user.map(g=>g.project).includes(id)",
+    });
+    projects = Table.findOne({ name: "api_del_projects" });
+    members = Table.findOne({ name: "api_del_members" });
+    attacker = await User.findOne({ email: "user@foo.com" });
+    victim = await User.findOne({ email: "staff@foo.com" });
+    expect(attacker.role_id).toBe(80);
+  });
+  afterAll(async () => {
+    if (members) await members.delete();
+    if (projects) await projects.delete();
+  });
+
+  const routes = {
+    "DELETE /api/:table/:id": (app, id) =>
+      request(app).delete(`/api/api_del_projects/${id}`),
+    "POST /api/:table/delete/:id": (app, id) =>
+      request(app).post(`/api/api_del_projects/delete/${id}`),
+  };
+  for (const [route, send] of Object.entries(routes)) {
+    it(`${route} only removes rows of the user's group`, async () => {
+      const victimId = await mkProject(victim);
+      const ownId = await mkProject(attacker);
+      const app = await getApp({ disableCsrf: true });
+      // log in last, memberships are loaded into the session user
+      const loginCookie = await getUserLoginCookie();
+      await send(app, victimId).set("Cookie", loginCookie);
+      expect(await projects.getRow({ id: victimId })).toBeTruthy();
+
+      await send(app, ownId)
+        .set("Cookie", loginCookie)
+        .expect(succeedJsonWith((r) => r === true));
+      expect(await projects.getRow({ id: ownId })).toBe(null);
+    });
+
+    it(`${route} with an API token only removes rows of the user's group`, async () => {
+      const victimId = await mkProject(victim);
+      const ownId = await mkProject(attacker);
+      const token = await attacker.getNewAPIToken();
+      const app = await getApp({ disableCsrf: true });
+      await send(app, victimId).set("Authorization", "Bearer " + token);
+      expect(await projects.getRow({ id: victimId })).toBeTruthy();
+
+      await send(app, ownId)
+        .set("Authorization", "Bearer " + token)
+        .expect(succeedJsonWith((r) => r === true));
+      expect(await projects.getRow({ id: ownId })).toBe(null);
+    });
+  }
+
+  it("update with an API token only changes rows of the user's group", async () => {
+    const victimId = await mkProject(victim);
+    const ownId = await mkProject(attacker);
+    const token = await attacker.getNewAPIToken();
+    const app = await getApp({ disableCsrf: true });
+    const update = (id) =>
+      request(app)
+        .post(`/api/api_del_projects/${id}`)
+        .set("Authorization", "Bearer " + token)
+        .send({ name: "changed" });
+    await update(victimId).expect(400);
+    expect((await projects.getRow({ id: victimId })).name).toBe("project");
+    await update(ownId).expect(200);
+    expect((await projects.getRow({ id: ownId })).name).toBe("changed");
   });
 });
 
