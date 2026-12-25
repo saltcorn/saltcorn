@@ -27,16 +27,16 @@ import db from "@saltcorn/data/db";
 import { isAdmin, error_catcher, isAdminOrHasConfigMinRole } from "./utils.js";
 import expressionBlurb from "../markup/expression_blurb.js";
 import {
-  readState,
   add_free_variables_to_joinfields,
   calcfldViewConfig,
 } from "@saltcorn/data/plugin-helper";
 import { wizardCardTitle } from "../markup/forms.js";
 import FieldRepeat from "@saltcorn/data/models/fieldrepeat";
 import { applyAsync, isWeb } from "@saltcorn/data/utils";
+import { show_calculated_fieldview } from "@saltcorn/data/web-mobile-commons";
 import { text, div } from "@saltcorn/markup/tags";
 import { mkFormContentNoLayout } from "@saltcorn/markup/form";
-import { FieldViewShow, Req, Res } from "@saltcorn/types/base_types";
+import { Req, Res } from "@saltcorn/types/base_types";
 import { instanceOfType, Type } from "@saltcorn/types/common_types";
 
 /**
@@ -1157,235 +1157,17 @@ router.post(
   "/show-calculated/:tableName/:fieldName/:fieldview",
   error_catcher(async (req: Req, res: Res) => {
     const { tableName, fieldName, fieldview } = req.params;
-    const table = Table.findOne({ name: tableName })!;
-    const role = req.user && req.user!.id ? req.user!.role_id : 100;
 
     getState()!.log(
       5,
       `Route /fields/show-calculated/${tableName}/${fieldName}/${fieldview} user=${req.user?.id}`
     );
-
-    const fields = table.getFields();
-    let row = { ...(req.body || {}) };
-    if (row && Object.keys(row).length > 0) readState(row, fields);
-
-    //need to get join fields from ownership into row
-    const joinFields: Record<string, any> = {};
-    if (table.ownership_formula && role > table.min_role_read) {
-      const freeVars = freeVariables(table.ownership_formula);
-      add_free_variables_to_joinfields(freeVars, joinFields, fields);
-    }
-    //console.log(joinFields, row);
-    const id = req.query.id || row.id;
-    //ownership must be decided on the stored row, never on posted values
-    let ownershipRow = row;
-    if (id) {
-      let [dbrow] = await table.getJoinedRows({ where: { id }, joinFields });
-      if (dbrow) ownershipRow = dbrow;
-      row = { ...dbrow, ...row };
-      //prevent overwriting ownership field
-      if (table.ownership_field_id) {
-        const ofield = fields.find(
-          (f: any) => f.id === table.ownership_field_id
-        )!;
-        row[ofield.name] = dbrow[ofield.name];
-      }
-    } else {
-      //may need to add joinfields
-      for (const { ref } of Object.values(joinFields)) {
-        if (row[ref]) {
-          const field = fields.find((f: any) => f.name === ref)!;
-          const reftable = Table.findOne({ name: field.reftable_name })!;
-          const refFields = await reftable.getFields();
-
-          const joinFields: Record<string, any> = {};
-          if (reftable.ownership_formula && role > reftable.min_role_read) {
-            const freeVars = freeVariables(reftable.ownership_formula);
-            add_free_variables_to_joinfields(freeVars, joinFields, refFields);
-          }
-          const [refRow] = await reftable.getJoinedRows({
-            where: { id: row[ref] },
-            joinFields,
-          });
-          if (
-            role <= reftable.min_role_read ||
-            (req.user && reftable.is_owner(req.user, refRow))
-          ) {
-            row[ref] = refRow;
-          }
-        }
-      }
-    }
-    if (
-      role > table.min_role_read &&
-      !(req.user && table.is_owner(req.user, ownershipRow))
-    ) {
-      //console.log("not owner", row, table.is_owner(req.user, ownershipRow));
-      res.status(401).send("");
-      return;
-    }
-    if (fieldName.includes(".")) {
-      //join field
-      const kpath = fieldName.split(".");
-      if (kpath.length === 2 && row[kpath[0]]) {
-        const field = fields.find((f: any) => f.name === kpath[0])!;
-        const reftable = Table.findOne({ name: field.reftable_name })!;
-        const refFields = await reftable.getFields();
-        const targetField = refFields.find((f: any) => f.name === kpath[1])!;
-        //console.log({ kpath, fieldview, targetField });
-        const q = { [reftable.pk_name]: row[kpath[0]] };
-        const joinFields: Record<string, any> = {};
-        if (reftable.ownership_formula && role > reftable.min_role_read) {
-          const freeVars = freeVariables(reftable.ownership_formula);
-          add_free_variables_to_joinfields(freeVars, joinFields, refFields);
-        }
-        const [refRow] = await reftable.getJoinedRows({ where: q, joinFields });
-        if (
-          role > reftable.min_role_read &&
-          !(req.user && reftable.is_owner(req.user, refRow))
-        ) {
-          //console.log("not jointable owner", refRow);
-
-          res.status(401).send("");
-          return;
-        }
-        let fv: any;
-        if (targetField.type === "Key") {
-          fv = getState()!.keyFieldviews[fieldview];
-          if (!fv) {
-            const reftable2 = Table.findOne({
-              name: targetField.reftable_name,
-            })!;
-            const refRow2 = (await reftable2.getRow(
-              {
-                [reftable2.pk_name]: refRow[kpath[1]],
-              },
-              { forUser: req.user, forPublic: !req.user }
-            ))!;
-            if (refRow2) {
-              res.send(
-                text(`${refRow2[targetField.attributes.summary_field]}`)
-              );
-            } else {
-              res.send("");
-            }
-            return;
-          }
-        }
-        if (targetField.type === "File") {
-          fv = getState()!.fileviews[fieldview];
-        } else {
-          fv = targetField.fieldviews?.[fieldview];
-          if (!fv)
-            fv =
-              targetField.fieldviews?.show || targetField.fieldviews?.as_text;
-        }
-
-        const configuration = req.query;
-        let configFields: any[] = [];
-        if (fv.configFields)
-          configFields = await applyAsync(fv.configFields, targetField);
-        readState(configuration, configFields);
-        res.send(fv.run(refRow[kpath[1]], req, configuration));
-        return;
-      } else if (row[kpath[0]]) {
-        let oldTable = table;
-        let oldRow = row;
-        for (const ref of kpath) {
-          const ofields = await oldTable.getFields();
-          const field = ofields.find((f: any) => f.name === ref)!;
-          if (field.is_fkey) {
-            const reftable = Table.findOne({ name: field.reftable_name })!;
-            if (!oldRow[ref]) break;
-            if (role > reftable.min_role_read) {
-              res.status401.send("");
-              return;
-            }
-            const q = { [reftable.pk_name]: oldRow[ref] };
-            oldRow = (await reftable.getRow(q, {
-              forUser: req.user,
-              forPublic: !req.user,
-            }))!;
-            oldTable = reftable;
-          }
-        }
-        if (oldRow) {
-          const value = oldRow[kpath[kpath.length - 1]];
-          //TODO run fieldview
-          if (value === null || typeof value === "undefined") res.send("");
-          else
-            res.send(
-              typeof value === "string"
-                ? value
-                : value?.toString
-                  ? value.toString()
-                  : `${value}`
-            );
-          return;
-        }
-      }
-      res.send("");
-      return;
-    }
-
-    const field = fields.find((f: any) => f.name === fieldName)!;
-
-    const formula = field.expression;
-
-    let result: any;
-    try {
-      if (!field.calculated) {
-        result = row[field.name];
-      } else if (field.stored && field.expression === "__aggregation") {
-        result = row[field.name];
-      } else if (field.stored) {
-        const f = get_async_expression_function(formula as string, fields);
-        //are there join fields in formula?
-        const joinFields: Record<string, any> = {};
-        add_free_variables_to_joinfields(
-          freeVariables(formula),
-          joinFields,
-          table.fields
-        );
-        for (const { target, ref, through, rename_object } of Object.values(
-          joinFields
-        )) {
-          const jf = table.getField(ref)!;
-          const jtable = Table.findOne(jf.reftable_name!)!;
-          const jrow = (await jtable.getRow(
-            { [jtable.pk_name]: row[ref]?.[jtable.pk_name] || row[ref] },
-            { forUser: req.user, forPublic: !req.user }
-          ))!;
-          row[ref] = jrow;
-          if (through) {
-            const jf2 = jtable.getField(through)!;
-            const jtable2 = Table.findOne(jf2.reftable_name!)!;
-            const jrow2 = (await jtable2.getRow(
-              {
-                [jtable2.pk_name]: jrow[through],
-              },
-              { forUser: req.user, forPublic: !req.user }
-            ))!;
-            row[ref][through] = jrow2;
-          }
-        }
-
-        result = await f(row);
-      } else {
-        const f = get_expression_function(formula as string, fields);
-        result = f(row);
-      }
-      const configuration = req.query;
-      const fv = field.fieldviews[fieldview];
-      if (!fv) res.send(text(result));
-      else
-        res.send(
-          (fv as FieldViewShow).run(result, req, { row, ...configuration })
-        );
-    } catch (e: any) {
-      console.error("show-calculated error", e);
-      return res.status(200).send(``);
-    }
+    // shared with the mobile app, which runs it offline
+    await show_calculated_fieldview(req, res, {
+      tableName,
+      fieldName,
+      fieldview,
+    });
   })
 );
 
