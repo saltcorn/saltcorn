@@ -714,7 +714,146 @@ describe("show-calculated ownership checks", () => {
       .post("/field/show-calculated/ownedsecrets/secret/show")
       .set("Cookie", loginCookie)
       .send({ id: row.id, owner: user.id })
+      .expect(401)
       .expect(shouldNotLeak);
+  });
+});
+
+describe("show-calculated joins and config", () => {
+  let mineId;
+  let otherId;
+
+  // sc_child          sc_parent               sc_status
+  // +--------+        +------------+          +------+
+  // | title  |   +--> | name       |   +----> | name |
+  // | parent | --+    | status     | --+      +------+
+  // +--------+        | owner      | --+
+  //                   | name_upper |   |      users
+  //                   +------------+   |      +-------+
+  //                                    +----> | email |
+  //                                           +-------+
+  // owned by:
+  //   sc_parent: owner === user.id
+  //   sc_child:  parent.owner === user.id
+  beforeAll(async () => {
+    const mkField = async (table, name, rest) =>
+      await Field.create({ table, name, label: name, ...rest });
+
+    const status = await Table.create("sc_status");
+    await mkField(status, "name", { type: "String" });
+
+    const parent = await Table.create("sc_parent");
+    await mkField(parent, "name", { type: "String" });
+    await mkField(parent, "status", {
+      type: "Key",
+      reftable_name: "sc_status",
+      attributes: { summary_field: "name" },
+    });
+    await mkField(parent, "owner", {
+      type: "Key",
+      reftable_name: "users",
+      attributes: { summary_field: "email" },
+    });
+    await mkField(parent, "name_upper", {
+      type: "String",
+      calculated: true,
+      expression: "name.toUpperCase()",
+    });
+    await parent.update({ ownership_formula: "owner === user.id" });
+
+    const child = await Table.create("sc_child");
+    await mkField(child, "title", { type: "String" });
+    await mkField(child, "parent", {
+      type: "Key",
+      reftable_name: "sc_parent",
+      attributes: { summary_field: "name" },
+    });
+    await child.update({ ownership_formula: "parent.owner === user.id" });
+
+    const user = await User.findOne({ email: "user@foo.com" });
+    const admin = await User.findOne({ email: "admin@foo.com" });
+    const parentTable = Table.findOne({ name: "sc_parent" });
+    // no status, the double join test needs an empty key in between
+    mineId = await parentTable.insertRow({ name: "mine", owner: user.id });
+    otherId = await parentTable.insertRow({ name: "other", owner: admin.id });
+  });
+
+  const showCalculated = async (cookie, path, body) => {
+    const app = await getApp({ disableCsrf: true });
+    return await request(app)
+      .post(`/field/show-calculated/${path}`)
+      .set("Cookie", cookie)
+      .send(body);
+  };
+
+  it("should be empty for a join to a missing row", async () => {
+    const res = await showCalculated(
+      await getAdminLoginCookie(),
+      "books/publisher.name/as_text",
+      { publisher: 9999 }
+    );
+    expect(res.statusCode).toBe(200);
+    expect(res.text).toBe("");
+  });
+
+  it("should be empty for a double join with an empty key in between", async () => {
+    // must not fall back to the name of the parent
+    const res = await showCalculated(
+      await getAdminLoginCookie(),
+      "sc_child/parent.status.name/as_text",
+      { parent: mineId }
+    );
+    expect(res.statusCode).toBe(200);
+    expect(res.text).toBe("");
+  });
+
+  it("should not allow a double join through an unreadable table", async () => {
+    // staff can read patients and books, but not publisher
+    const res = await showCalculated(
+      await getStaffLoginCookie(),
+      "patients/favbook.publisher.name/as_text",
+      { favbook: 2 }
+    );
+    expect(res.statusCode).toBe(401);
+    expect(res.text).toBe("");
+  });
+
+  it("should show a number from a double join", async () => {
+    const res = await showCalculated(
+      await getAdminLoginCookie(),
+      "patients/favbook.publisher.id/show",
+      { favbook: 2 }
+    );
+    expect(res.statusCode).toBe(200);
+    expect(res.text).toBe("1");
+  });
+
+  it("should use the fieldview config on a calculated field", async () => {
+    const res = await showCalculated(
+      await getAdminLoginCookie(),
+      "sc_parent/name_upper/ellipsize?nchars=6",
+      { name: "calculated" }
+    );
+    expect(res.statusCode).toBe(200);
+    expect(res.text).toBe("CAL...");
+  });
+
+  it("should check ownership of a new row through its parent", async () => {
+    const cookie = await getUserLoginCookie();
+    const path = "sc_child/title/as_text";
+    const own = await showCalculated(cookie, path, {
+      title: "new",
+      parent: mineId,
+    });
+    expect(own.statusCode).toBe(200);
+    expect(own.text).toBe("new");
+
+    const other = await showCalculated(cookie, path, {
+      title: "new",
+      parent: otherId,
+    });
+    expect(other.statusCode).toBe(401);
+    expect(other.text).toBe("");
   });
 });
 
