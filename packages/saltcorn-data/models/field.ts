@@ -429,7 +429,38 @@ class Field implements AbstractField {
         (f: any) => f.name === this.attributes.relation
       );
 
+      let rowsWhere = where;
+      // like where above, an explicit where0 (e.g. the builder preview)
+      // replaces the configured filters
+      if (
+        !where0 &&
+        this.attributes.toplevel_where &&
+        relField?.reftable_name
+      ) {
+        const topTable = Table.findOne(relField.reftable_name)!;
+        const topRows = await topTable.getRows(
+          jsexprToWhere(
+            this.attributes.toplevel_where,
+            extraCtx,
+            topTable.getFields()
+          ),
+          { fields: [topTable.pk_name] }
+        );
+        const inTopLevel: Where = {
+          [this.attributes.relation]: {
+            in: topRows.map((r: Row) => r[topTable.pk_name]),
+          },
+        };
+        rowsWhere = rowsWhere ? { and: [rowsWhere, inTopLevel] } : inTopLevel;
+      }
+      // keep the saved value selectable, as select does
+      if (existingValue && rowsWhere)
+        rowsWhere = {
+          or: [{ [refTable.pk_name]: existingValue }, rowsWhere],
+        };
+
       const rows = await refTable.getJoinedRows({
+        where: rowsWhere,
         forUser: user,
         forPublic: user?.role_id === 100,
         joinFields: {

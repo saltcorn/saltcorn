@@ -410,6 +410,60 @@ describe("view with two level select", () => {
   });
 });
 
+describe("two level select where", () => {
+  // tracks_on_album.album -> albums.cover -> covers
+  // album A has the green cover, album B the blue one
+  const twoLevelOptions = async (attributes: GenObj, existingValue?: any) => {
+    const table = Table.findOne({ name: "tracks_on_album" });
+    assertIsSet(table);
+    const field = new Field(table.getField("album")!);
+    field.fieldview = "two_level_select";
+    field.attributes = {
+      ...field.attributes,
+      relation: "cover",
+      ...attributes,
+    };
+    await field.fill_fkey_options(
+      false,
+      undefined,
+      {},
+      undefined,
+      undefined,
+      existingValue
+    );
+    return field.options;
+  };
+  const green = { id: 1, options: [{ label: "album A", value: 1 }] };
+  const blue = { id: 2, options: [{ label: "album B", value: 2 }] };
+
+  it("lists everything without a where", async () => {
+    expect(await twoLevelOptions({})).toEqual({
+      "green cover": green,
+      "blue cover": blue,
+    });
+  });
+  it("applies where to the second level", async () => {
+    expect(await twoLevelOptions({ where: 'name === "album A"' })).toEqual({
+      "green cover": green,
+    });
+  });
+  it("applies toplevel_where to the first level", async () => {
+    expect(
+      await twoLevelOptions({ toplevel_where: 'name === "blue cover"' })
+    ).toEqual({ "blue cover": blue });
+  });
+  it("lists nothing when no first level row matches", async () => {
+    expect(
+      await twoLevelOptions({ toplevel_where: 'name === "no such cover"' })
+    ).toEqual({});
+  });
+  it("keeps the saved value", async () => {
+    expect(
+      await twoLevelOptions({ toplevel_where: 'name === "blue cover"' }, 1)
+    ).toEqual({ "green cover": green, "blue cover": blue });
+  });
+});
+
 describe("subviews with relations", () => {
   it("show_user_with_independent_feed", async () => {
     const testser = (res: any) => {
