@@ -965,6 +965,33 @@ function apply_calculated_fields(
 }
 
 /**
+ * Order stored formula fields so each comes after the formula fields it
+ * reads. Fields with no such dependency, or in a cycle, keep their order.
+ */
+const orderByFormulaDependencies = (formulaFields: Field[]): Field[] => {
+  const byName = new Map(formulaFields.map((f) => [f.name, f]));
+  const reads = (field: Field): string[] => {
+    try {
+      return [...freeVariables(field.expression)]
+        .map((v) => v.split(".")[0])
+        .filter((nm) => nm !== field.name && byName.has(nm));
+    } catch {
+      return []; // an expression that does not parse fails when compiled
+    }
+  };
+  const ordered: Field[] = [];
+  const seen = new Set<string>();
+  const visit = (field: Field) => {
+    if (seen.has(field.name)) return;
+    seen.add(field.name);
+    for (const nm of reads(field)) visit(byName.get(nm)!);
+    ordered.push(field);
+  };
+  formulaFields.forEach(visit);
+  return ordered;
+};
+
+/**
  * @param {*} row
  * @param {*} fields
  * @returns {Promise<any>}
@@ -1037,43 +1064,38 @@ const apply_calculated_fields_stored = async (
     }
   }
   let row1 = hasExprs ? await transform(row) : row;
-  hasExprs = false;
-  for (const field of fields) {
-    if (
-      field.calculated &&
-      field.stored &&
-      field.expression !== "__aggregation"
-    ) {
-      hasExprs = true;
-      let f: Function;
-      try {
-        if (!field.expression) throw new Error(`The fields has no expression`);
-        f = get_async_expression_function(field.expression, [
-          ...fields,
-          ...Object.keys(row)
-            .filter((k) => k.includes("Ⱶ"))
-            .map((k) => k),
-        ]);
-      } catch (e: any) {
-        e.message = `Error in calculating "${field.name}": ${e.message}`;
-        throw e;
-      }
-      const oldf = transform;
-      transform = async (row) => {
-        try {
-          const x = await f(row, user);
-          row[field.name] = x;
-        } catch (e: any) {
-          e.message = `Error in calculating "${field.name}": ${e.message}`;
-          throw e;
-        }
-        return await oldf(row);
-      };
+  // a formula can read other stored formulas in the same row: compute them
+  // in dependency order, each on the row the ones before it have updated
+  const formulas: Array<{ field: Field; f: Function }> = [];
+  for (const field of orderByFormulaDependencies(
+    fields.filter(
+      (field) =>
+        field.calculated && field.stored && field.expression !== "__aggregation"
+    )
+  )) {
+    try {
+      if (!field.expression) throw new Error(`The fields has no expression`);
+      const f = get_async_expression_function(field.expression, [
+        ...fields,
+        ...Object.keys(row)
+          .filter((k) => k.includes("Ⱶ"))
+          .map((k) => k),
+      ]);
+      formulas.push({ field, f });
+    } catch (e: any) {
+      e.message = `Error in calculating "${field.name}": ${e.message}`;
+      throw e;
     }
   }
-  if (hasExprs) {
-    return await transform(row1);
-  } else return row1;
+  for (const { field, f } of formulas) {
+    try {
+      row1[field.name] = await f(row1, user);
+    } catch (e: any) {
+      e.message = `Error in calculating "${field.name}": ${e.message}`;
+      throw e;
+    }
+  }
+  return row1;
 };
 /**
  * Recalculate calculated columns that are stored in db

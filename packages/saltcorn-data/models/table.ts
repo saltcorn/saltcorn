@@ -3112,6 +3112,8 @@ class Table implements AbstractTable {
         changedFields ? ` changedFields=${[...(changedFields || [])]}` : ""
       }`
     );
+    // iterations counts the tables a change has moved up through. updateRow
+    // already added one for this step, so the updates below pass it on as is
     if (iterations > 5) return;
     const calc_agg_fields = await Field.find(
       {
@@ -3168,7 +3170,7 @@ class Table implements AbstractTable {
             undefined,
             undefined,
             undefined,
-            iterations + 1
+            iterations
           );
         }
       }
@@ -3203,7 +3205,7 @@ class Table implements AbstractTable {
             undefined,
             undefined,
             undefined,
-            iterations + 1
+            iterations
           );
         }
       }
@@ -3263,7 +3265,7 @@ class Table implements AbstractTable {
                 undefined,
                 undefined,
                 undefined,
-                iterations + 1
+                iterations
               );
             }
         } else {
@@ -3283,7 +3285,7 @@ class Table implements AbstractTable {
                 undefined,
                 undefined,
                 undefined,
-                iterations + 1
+                iterations
               );
             }
           }
