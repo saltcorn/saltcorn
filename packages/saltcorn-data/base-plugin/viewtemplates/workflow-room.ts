@@ -235,19 +235,25 @@ const run = async (
           { limit: 1, orderBy: "id", orderDesc: true }
         )
       : await WorkflowRun.findOne({ id: state.id });
-    if (wfRun) {
-      if (wfRun.started_by != req.user?.id && req.user?.role_id != 1)
-        return "Not authorized";
-      if (trigger!.configuration.save_traces) {
-        const traces = await WorkflowTrace.find(
-          { run_id: wfRun.id },
-          { orderBy: "step_started_at" }
-        );
-        prevItems = await getHtmlFromTraces({ run: wfRun, req, viewname, traces });
-      }
-    } else {
-      if (!isPreview) return "Run not found";
-      else return "No runs yet";
+    if (!wfRun) return isPreview ? "No runs yet" : "Run not found";
+    if (wfRun.started_by != req.user?.id && req.user?.role_id != 1)
+      return "Not authorized";
+  } else if (trigger!.configuration?.reopen_waiting_run)
+    // pick up this user's paused run instead of starting a blank one
+    wfRun = await WorkflowRun.findWaitingForUser(trigger!.id!, req.user);
+
+  if (wfRun) {
+    if (trigger!.configuration.save_traces) {
+      const traces = await WorkflowTrace.find(
+        { run_id: wfRun.id },
+        { orderBy: "step_started_at" }
+      );
+      prevItems = await getHtmlFromTraces({
+        run: wfRun,
+        req,
+        viewname,
+        traces,
+      });
     }
   } else
     wfRun = await WorkflowRun.create({
