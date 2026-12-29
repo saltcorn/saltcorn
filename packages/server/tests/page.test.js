@@ -141,6 +141,20 @@ describe("page create", () => {
       .expect(toInclude("Land here"));
   });
 
+  it("previews the html file without accessing the iframe content", async () => {
+    const app = await getApp({ disableCsrf: true });
+    const res = await request(app)
+      .get("/pageedit/edit/new_page_with_html_file")
+      .set("Cookie", await getAdminLoginCookie());
+    expect(res.status).toBe(200);
+    // the preview is sandboxed for the owner of the file
+    expect(res.text).not.toContain("contentWindow");
+    expect(res.text).toMatch(
+      /<iframe[^>]*src="\/files\/serve\/[^"]*fixed_page\.html\?v=\d+"/
+    );
+    expect(res.text).toMatch(/fixed_page\.html\?v=(&#39;|') \+ Date\.now\(\)/);
+  });
+
   it("does not find the html file for staff or public", async () => {
     const app = await getApp({ disableCsrf: true });
     await request(app)
