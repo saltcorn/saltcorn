@@ -460,6 +460,7 @@
 	"Add constraint": "Add constraint",
 	"Add constraint to %s": "Add constraint to %s",
 	"Cannot delete users table": "Cannot delete users table",
+	"Cannot delete your own account": "Cannot delete your own account",
 	"Test run": "Test run",
 	"Test run output": "Test run output",
 	"Run %s": "Run %s",

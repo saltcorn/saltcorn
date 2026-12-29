@@ -3138,7 +3138,7 @@ function entitiesListInit(config) {
         alert("Failed to set role for some selected items");
       }
       items.forEach((item) => {
-        if (updatedKeys.size && !updatedKeys.has(item.key)) return;
+        if (!updatedKeys.has(item.key)) return;
         const row = findRowByKey(item.key);
         if (!row) return;
         if (isWriteMode && item.type === "table") {
@@ -3391,11 +3391,7 @@ function entitiesListInit(config) {
         });
         if (!res.ok) throw new Error(await res.text());
         const payload = await res.json();
-        const keysToRemove = new Set(
-          payload.deletedKeys && payload.deletedKeys.length
-            ? payload.deletedKeys
-            : items.map((i) => i.key)
-        );
+        const keysToRemove = new Set(payload.deletedKeys);
         removeRowsByKeys(keysToRemove);
         if (payload.errors && payload.errors.length) {
           console.error("Bulk delete errors", payload.errors);
