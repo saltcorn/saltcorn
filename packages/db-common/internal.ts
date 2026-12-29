@@ -279,12 +279,16 @@ export const ftsFieldsSqlExpr = (
   fields
     .filter((f: any) => f.is_fkey && f?.attributes?.include_fts)
     .forEach((f) => {
+      const refname = sqlsanitize(f.refname || "id");
+      // stored field attributes are user input: sanitize all identifiers
+      const summary_field =
+        sqlsanitize(f.attributes.summary_field || "") || refname;
       fldsArray.push(
-        `coalesce((select "${f.attributes.summary_field}" from ${
+        `coalesce((select "${summary_field}" from ${
           schema ? `"${schema}".` : ""
-        }"${sqlsanitize(f.reftable_name!)}" rt where rt."${f.refname}"=${
+        }"${sqlsanitize(f.reftable_name!)}" rt where rt."${refname}"=${
           table ? `"${sqlsanitize(table)}".` : ""
-        }"${f.name}"),'')`
+        }"${sqlsanitize(f.name)}"),'')`
       );
     });
   fldsArray.sort();

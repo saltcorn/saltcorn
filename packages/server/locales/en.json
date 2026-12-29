@@ -2171,5 +2171,6 @@
 	"Changed": "Changed",
 	"(not set)": "(not set)",
 	"(removed)": "(removed)",
+	"Not a valid summary field": "Not a valid summary field",
 	"User must have this role or higher to run the row click action": "User must have this role or higher to run the row click action"
 }

@@ -243,6 +243,34 @@ const translateAttribute = (attr: any, req: Req) => {
 };
 
 /**
+ * The workflow context comes from the client, so names that end up as SQL
+ * identifiers have to be checked again before the field is saved.
+ * @param {object} req
+ * @param {*} context
+ * @param {string} [reftable_name]
+ * @returns {Promise<void>}
+ */
+const checkFieldIdentifiers = async (
+  req: Req,
+  context: any,
+  reftable_name?: string
+): Promise<void> => {
+  const { id, name, summary_field } = context;
+  if (name && (typeof name !== "string" || db.sqlsanitize(name) !== name)) {
+    // discovered tables can have unusual column names, allow keeping those
+    const existing = id ? await Field.findOne({ id }) : null;
+    if (existing?.name !== name)
+      throw new Error(req.__("Not a valid field name"));
+  }
+  const refTableName = reftable_name || context.reftable_name;
+  if (summary_field && refTableName) {
+    const reftable = Table.findOne({ name: refTableName });
+    if (!reftable?.getFields().some((f: any) => f.name === summary_field))
+      throw new Error(req.__("Not a valid summary field"));
+  }
+};
+
+/**
  * @param {*} req
  * @returns {Workflow}
  */
@@ -329,6 +357,7 @@ const fieldFlow = (req: Req) =>
       }
       const table = Table.findOne({ id: table_id })!;
       try {
+        await checkFieldIdentifiers(req, context, reftable_name);
         await db.withTransaction(async () => {
           if (context.id) {
             const field = (await Field.findOne({ id: context.id }))!;
