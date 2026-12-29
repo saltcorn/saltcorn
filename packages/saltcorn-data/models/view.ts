@@ -25,7 +25,10 @@ import {
   prepMobileRows,
   hashString,
   cloneName,
+  InvalidAdminAction,
 } from "../utils.js";
+import { renameViewIn } from "./view_references.js";
+import type { ViewRenamePlan } from "./view_references.js";
 
 import tags from "@saltcorn/markup/tags";
 const { div } = tags;
@@ -54,7 +57,7 @@ import { AbstractTag } from "@saltcorn/types/model-abstracts/abstract_tag";
 import bcryptjs from "bcryptjs";
 const { hash } = bcryptjs;
 
-import { remove_from_menu } from "./config.js";
+import { remove_from_menu, save_menu_items, configTypes } from "./config.js";
 
 declare const saltcorn: any;
 
@@ -1069,6 +1072,191 @@ class View implements AbstractView {
       }
     }
     return { embeddedViews, linkedViews };
+  }
+
+  /**
+   * The views, pages, library items, triggers, menu items and settings
+   * that use this view by name. Renaming the view updates them
+   */
+  async inbound_references(): Promise<Omit<ViewRenamePlan, "conflicts">> {
+    const { conflicts, ...refs } = await this.rename_plan(this.name);
+    return refs;
+  }
+
+  /**
+   * What renaming this view to newName would update, without changing
+   * anything. Names in HTML, free URLs, formulas and code are not found
+   * @param newName
+   */
+  async rename_plan(newName: string): Promise<ViewRenamePlan> {
+    return (await this.collect_rename(newName)).plan;
+  }
+
+  /**
+   * Rename this view and update everything that uses it by name, in one
+   * transaction. Throws if a reference keeps the name in a format that
+   * newName does not fit (see rename_plan's conflicts)
+   * @param newName
+   * @returns what was updated
+   */
+  async rename(newName: string): Promise<ViewRenamePlan> {
+    const { plan, updates, settingUpdates } =
+      await this.collect_rename(newName);
+    if (plan.conflicts.length)
+      throw new InvalidAdminAction(
+        `View ${this.name} cannot be renamed to ${newName}: ${plan.conflicts.join(
+          ", "
+        )} refer to it in a format that cannot hold "." or ":"`
+      );
+    const run = async () => {
+      await View.update({ name: newName }, this.id!);
+      for (const update of updates) await update();
+      // Settings and state refreshes signal the other processes to reload
+      // from the database, so they wait until the new names are committed
+      const afterCommit = async (f: () => Promise<void>) =>
+        db.afterCommit ? await db.afterCommit(f) : await f();
+      await afterCommit(async () => {
+        for (const update of settingUpdates) await update();
+        const state = getState()!;
+        await state.refresh_views();
+        await state.refresh_pages();
+        await state.refresh_triggers();
+      });
+    };
+    const transaction = db.openOrUseTransaction || db.withTransaction;
+    if (transaction) await transaction(run);
+    else await run();
+    this.name = newName;
+    return plan;
+  }
+
+  /**
+   * Find what refers to this view by name and prepare the updates that
+   * point it to newName
+   * @param newName
+   */
+  async collect_rename(newName: string): Promise<{
+    plan: ViewRenamePlan;
+    updates: Array<() => Promise<void>>;
+    settingUpdates: Array<() => Promise<void>>;
+  }> {
+    const Trigger = (await import("./trigger.js")).default;
+    const WorkflowStep = (await import("./workflow_step.js")).default;
+    const Library = (await import("./library.js")).default;
+    const oldName = this.name;
+    const state = getState()!;
+    const plan: ViewRenamePlan = {
+      views: [],
+      pages: [],
+      library: [],
+      triggers: [],
+      menu_items: [],
+      settings: [],
+      conflicts: [],
+    };
+    const updates: Array<() => Promise<void>> = [];
+    const settingUpdates: Array<() => Promise<void>> = [];
+    const addName = (list: string[], name: string) => {
+      if (!list.includes(name)) list.push(name);
+    };
+    // rewritten copy of value, or undefined if it does not use the view
+    const rename = (value: any, list: string[], name: string) => {
+      const res = renameViewIn(value, oldName, newName);
+      if (!res.count) return undefined;
+      addName(list, name);
+      if (res.conflicts) addName(plan.conflicts, name);
+      return res.value;
+    };
+
+    for (const view of await View.find({})) {
+      let configuration;
+      if (view.id === this.id) {
+        // its own configuration usually keeps its name as viewname; update
+        // that too, but do not list the view as using itself
+        const res = renameViewIn(view.configuration, oldName, newName);
+        if (res.conflicts) addName(plan.conflicts, view.name);
+        if (res.count) configuration = res.value;
+      } else configuration = rename(view.configuration, plan.views, view.name);
+      if (configuration)
+        updates.push(() => View.update({ configuration }, view.id!));
+    }
+    for (const page of await Page.find({})) {
+      const layout = rename(page.layout, plan.pages, page.name);
+      if (layout) updates.push(() => Page.update(page.id!, { layout }));
+    }
+    for (const item of await Library.find({})) {
+      const layout = rename(item.layout, plan.library, item.name);
+      if (layout) updates.push(() => item.update({ layout }));
+    }
+    const triggers = Trigger.find({});
+    for (const trigger of triggers) {
+      const configuration = rename(
+        trigger.configuration,
+        plan.triggers,
+        trigger.name!
+      );
+      if (configuration)
+        updates.push(() => Trigger.update(trigger.id!, { configuration }));
+    }
+    for (const step of await WorkflowStep.find({})) {
+      const trigger = triggers.find((t) => t.id === step.trigger_id);
+      const configuration = rename(
+        step.configuration,
+        plan.triggers,
+        trigger?.name || step.name
+      );
+      if (configuration) updates.push(() => step.update({ configuration }));
+    }
+
+    const menu = state.getConfigCopy("menu_items", []);
+    const menuRes = renameViewIn(menu, oldName, newName);
+    if (menuRes.count) {
+      const findLabels = (items: any[]) => {
+        for (const item of items || []) {
+          if (item?.type === "View" && item.viewname === oldName)
+            addName(plan.menu_items, item.label || item.viewname);
+          if (Array.isArray(item?.subitems)) findLabels(item.subitems);
+        }
+      };
+      findLabels(menu);
+      if (!plan.menu_items.length) plan.menu_items.push("Menu");
+      if (menuRes.conflicts) addName(plan.conflicts, "Menu");
+      settingUpdates.push(() => save_menu_items(menuRes.value));
+    }
+    const settingLabel = (key: string) => configTypes[key]?.label || key;
+    for (const key of [
+      "login_form",
+      "signup_form",
+      "new_user_form",
+      "user_settings_form",
+      "reset_password_email_view",
+      "verification_view",
+    ]) {
+      if (state.getConfig(key) !== oldName) continue;
+      addName(plan.settings, settingLabel(key));
+      settingUpdates.push(() => state.setConfig(key, newName));
+    }
+    const globalSearch = state.getConfigCopy("globalSearch", {}) || {};
+    if (Object.values(globalSearch).includes(oldName)) {
+      addName(plan.settings, settingLabel("globalSearch"));
+      for (const [table, view] of Object.entries(globalSearch))
+        if (view === oldName) globalSearch[table] = newName;
+      settingUpdates.push(() => state.setConfig("globalSearch", globalSearch));
+    }
+    const mobile = state.getConfigCopy("mobile_builder_settings", {}) || {};
+    if (
+      (!mobile.entryPointType || mobile.entryPointType === "view") &&
+      mobile.entryPoint === oldName
+    ) {
+      addName(plan.settings, settingLabel("mobile_builder_settings"));
+      settingUpdates.push(() =>
+        state.setConfig("mobile_builder_settings", {
+          ...mobile,
+          entryPoint: newName,
+        })
+      );
+    }
+    return { plan, updates, settingUpdates };
   }
 
   async connected_objects(): Promise<ConnectedObjects> {
