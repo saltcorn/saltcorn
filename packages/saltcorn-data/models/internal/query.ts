@@ -151,7 +151,7 @@ export const process_aggregations = (
         field &&
         (aggregate.startsWith("Latest ") || aggregate.startsWith("Earliest "))
       ) {
-        const dateField = aggregate.split(" ")[1];
+        const dateField = sqlsanitize(aggregate.split(" ")[1] || "");
         const isLatest = aggregate.startsWith("Latest ");
         let whereClause = "";
         let whereClause1 = ref ? `"${sqlsanitize(ref)}"=a."${ownField}"` : "";

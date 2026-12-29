@@ -548,6 +548,28 @@ describe("Table get data", () => {
     expect(michaels.length).toStrictEqual(2);
     expect(Math.round(michaels[0].last_temp)).toBe(37);
   });
+  it("should sanitize date field in latest and earliest aggregations", async () => {
+    const patients = Table.findOne({ name: "patients" })!;
+    assertIsSet(patients);
+    for (const stat of ["Latest", "Earliest"]) {
+      const getQuery = (dateField: string) =>
+        patients.getJoinedQuery({
+          orderBy: "id",
+          aggregations: {
+            last_temp: {
+              table: "readings",
+              ref: "patient_id",
+              field: "temperature",
+              aggregate: `${stat} ${dateField}`,
+            },
+          },
+        });
+      const expected = await getQuery("date");
+      const quoted = await getQuery('da"te');
+      expect(expected.sql!.includes('"date"')).toBe(true);
+      expect(quoted.sql).toBe(expected.sql);
+    }
+  });
   it("should get double joined rows", async () => {
     const readings = Table.findOne({ name: "readings" })!;
     assertIsSet(readings);
