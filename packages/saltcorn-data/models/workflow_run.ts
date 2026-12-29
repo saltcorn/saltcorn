@@ -66,7 +66,7 @@ class WorkflowRun {
   started_by?: number;
   error?: string;
   session_id?: string;
-  status: "Pending" | "Running" | "Finished" | "Waiting" | "Error";
+  status: "Pending" | "Running" | "Finished" | "Waiting" | "Error" | "Stopped";
   current_step: any[];
   steps?: Array<WorkflowStep>;
 
@@ -251,6 +251,92 @@ class WorkflowRun {
 
   get current_step_name() {
     return this.current_step[this.current_step.length - 1];
+  }
+
+  /**
+   * Ids of runs that have been asked to stop. Kept in an ephemeral config
+   * value so that every process sees it without a database read.
+   */
+  static stopRequestedIds(): number[] {
+    return getState()!.getConfig("workflow_runs_to_stop", []) || [];
+  }
+
+  get stop_requested(): boolean {
+    return !!this.id && WorkflowRun.stopRequestedIds().includes(this.id);
+  }
+
+  private static async setStopRequested(id: number, requested: boolean) {
+    const ids = WorkflowRun.stopRequestedIds().filter((x) => x !== id);
+    if (requested) ids.push(id);
+    await getState()!.setConfig("workflow_runs_to_stop", ids);
+  }
+
+  // Called before each step: if a stop was asked for, mark the run Stopped.
+  private async stopIfRequested(): Promise<boolean> {
+    if (!this.stop_requested) return false;
+    await this.update({ status: "Stopped" });
+    await WorkflowRun.setStopRequested(this.id!, false);
+    return true;
+  }
+
+  /**
+   * Stop this run. A step in progress is never interrupted: a Running run is
+   * flagged and stops itself before its next step. Pending and Waiting runs
+   * have no step in progress, so they are marked Stopped now. They are
+   * flagged too, so that a copy of the run still held in memory (a
+   * WaitNextTick timer, or a parent waiting on a sub-workflow) stops as well.
+   */
+  async stop(): Promise<void> {
+    if (!["Pending", "Running", "Waiting"].includes(this.status))
+      throw new Error(`Cannot stop a workflow run that is ${this.status}`);
+    await WorkflowRun.setStopRequested(this.id!, true);
+    if (this.status === "Running") return;
+    if (this.status === "Waiting")
+      await this.update({
+        status: "Stopped",
+        wait_info: { ...(this.wait_info || {}), stopped_from: "Waiting" },
+      });
+    else await this.update({ status: "Stopped" });
+  }
+
+  /**
+   * Put a Stopped run back where it was. A run that was waiting is Waiting
+   * again, with its wait conditions intact; any other run continues from
+   * the step it stopped before. Call run() afterwards to carry on.
+   */
+  async prepareRestart(): Promise<void> {
+    if (this.status !== "Stopped")
+      throw new Error(`Cannot restart a workflow run that is ${this.status}`);
+    await WorkflowRun.setStopRequested(this.id!, false);
+    const { stopped_from, ...wait_info } = this.wait_info || {};
+    if (stopped_from === "Waiting") {
+      await this.update({ status: "Waiting", wait_info });
+      getState()!.waitingWorkflows = true;
+    } else await this.update({ status: "Running" });
+  }
+
+  /**
+   * Clear the error of an Error run so that it retries the step that
+   * failed. Call run() afterwards to carry on.
+   */
+  async prepareResume(): Promise<void> {
+    if (this.status !== "Error")
+      throw new Error(`Cannot resume a workflow run that is ${this.status}`);
+    await WorkflowRun.setStopRequested(this.id!, false);
+    await this.update({ status: "Running", error: null });
+  }
+
+  /**
+   * Create a new Pending run of the same workflow, starting from the first
+   * step with a copy of this run's context.
+   */
+  async clone(): Promise<WorkflowRun> {
+    return await WorkflowRun.create({
+      trigger_id: this.trigger_id,
+      context: structuredClone(this.context),
+      started_by: this.started_by,
+      session_id: this.session_id,
+    });
   }
 
   async createTrace(step_name: string, user?: AbstractUser) {
@@ -468,7 +554,13 @@ class WorkflowRun {
     trace?: boolean;
     req?: any;
   }) {
-    if (this.status === "Error" || this.status === "Finished") return;
+    if (
+      this.status === "Error" ||
+      this.status === "Finished" ||
+      this.status === "Stopped"
+    )
+      return;
+    if (await this.stopIfRequested()) return;
     //get steps
     const steps = await WorkflowStep.find({ trigger_id: this.trigger_id });
     this.steps = steps;
@@ -514,6 +606,8 @@ class WorkflowRun {
       await this.update({ status: "Running" });
     //run in loop
     while (step) {
+      // the previous step is complete and the next one is saved
+      if (await this.stopIfRequested()) break;
       if (step.name !== (this.current_step as unknown as string)) {
         this.set_current_step(step.name);
         await this.update({ current_step: this.current_step });
