@@ -1978,3 +1978,242 @@ describe("Page embeds honor authorize_page, checked by the embedder", () => {
   });
 });
 
+
+describe("deleteRows ownership at the min_role_write boundary", () => {
+  // user role (80) == min_role_write, but > min_role_read (40): the user may
+  // write but cannot read all rows, so ownership must restrict deletes.
+  const mkUsers = async () => {
+    const owner = await User.findOne({ email: "user@foo.com" }); // role 80
+    const other = await User.findOne({ email: "staff@foo.com" }); // role 40
+    assertIsSet(owner);
+    assertIsSet(other);
+    expect(owner.role_id).toBe(80);
+    return { attacker: owner, victim: other };
+  };
+
+  it("enforces ownership field on delete", async () => {
+    const { attacker, victim } = await mkUsers();
+    const tbl = await Table.create("DelBoundaryOwnField", {
+      min_role_read: 40,
+      min_role_write: 80,
+    });
+    try {
+      await Field.create({ table: tbl, name: "name", type: "String" });
+      const ofield = await Field.create({
+        table: tbl,
+        name: "owner",
+        type: "Key to users",
+      });
+      await tbl.update({ ownership_field_id: ofield.id });
+      const t = Table.findOne({ name: "DelBoundaryOwnField" });
+      assertIsSet(t);
+      const victimId = await t.insertRow({ name: "victim", owner: victim.id });
+      const ownId = await t.insertRow({ name: "own", owner: attacker.id });
+
+      // update is already blocked
+      expect(await t.updateRow({ name: "pwned" }, victimId, attacker)).toBe(
+        "Not authorized"
+      );
+      await t.deleteRows({ id: victimId }, attacker);
+      expect((await t.getRow({ id: victimId }))?.name).toBe("victim");
+      // unrestricted where must not delete others' rows either
+      await t.deleteRows({}, attacker);
+      expect((await t.getRow({ id: victimId }))?.name).toBe("victim");
+      expect(await t.getRow({ id: ownId })).toBe(null);
+
+      // owner can still delete their own row
+      const ownId2 = await t.insertRow({ name: "own2", owner: attacker.id });
+      await t.deleteRows({ id: ownId2 }, attacker);
+      expect(await t.getRow({ id: ownId2 })).toBe(null);
+
+      // a user who can read and write all rows may delete any row
+      await t.deleteRows({ id: victimId }, { id: 999, role_id: 40 });
+      expect(await t.getRow({ id: victimId })).toBe(null);
+    } finally {
+      await tbl.delete();
+    }
+  });
+
+  it("enforces ownership formula on delete", async () => {
+    const { attacker, victim } = await mkUsers();
+    const tbl = await Table.create("DelBoundaryOwnFormula", {
+      min_role_read: 40,
+      min_role_write: 80,
+    });
+    try {
+      await Field.create({ table: tbl, name: "name", type: "String" });
+      await Field.create({ table: tbl, name: "author_id", type: "Integer" });
+      await tbl.update({ ownership_formula: "user.id === author_id" });
+      const t = Table.findOne({ name: "DelBoundaryOwnFormula" });
+      assertIsSet(t);
+      const victimId = await t.insertRow({
+        name: "victim",
+        author_id: victim.id,
+      });
+      const ownId = await t.insertRow({ name: "own", author_id: attacker.id });
+
+      await t.deleteRows({ id: victimId }, attacker);
+      expect((await t.getRow({ id: victimId }))?.name).toBe("victim");
+      await t.deleteRows({}, attacker);
+      expect((await t.getRow({ id: victimId }))?.name).toBe("victim");
+      expect(await t.getRow({ id: ownId })).toBe(null);
+    } finally {
+      await tbl.delete();
+    }
+  });
+
+  it("enforces non-mergeable ownership formula on delete", async () => {
+    const { attacker, victim } = await mkUsers();
+    const tbl = await Table.create("DelBoundaryOwnFormula2", {
+      min_role_read: 40,
+      min_role_write: 80,
+    });
+    try {
+      await Field.create({ table: tbl, name: "name", type: "String" });
+      await Field.create({ table: tbl, name: "author_id", type: "Integer" });
+      // formula that cannot be translated into a where clause
+      await tbl.update({
+        ownership_formula: "user.id === author_id || name.length < 0",
+      });
+      const t = Table.findOne({ name: "DelBoundaryOwnFormula2" });
+      assertIsSet(t);
+      const victimId = await t.insertRow({
+        name: "victim",
+        author_id: victim.id,
+      });
+      const ownId = await t.insertRow({ name: "own", author_id: attacker.id });
+
+      await t.deleteRows({ id: victimId }, attacker);
+      expect((await t.getRow({ id: victimId }))?.name).toBe("victim");
+      await t.deleteRows({}, attacker);
+      expect((await t.getRow({ id: victimId }))?.name).toBe("victim");
+      expect(await t.getRow({ id: ownId })).toBe(null);
+    } finally {
+      await tbl.delete();
+    }
+  });
+
+  it("refuses delete at write boundary when table has no ownership", async () => {
+    const { attacker } = await mkUsers();
+    const tbl = await Table.create("DelBoundaryNoOwner", {
+      min_role_read: 40,
+      min_role_write: 80,
+    });
+    try {
+      await Field.create({ table: tbl, name: "name", type: "String" });
+      const t = Table.findOne({ name: "DelBoundaryNoOwner" });
+      assertIsSet(t);
+      const id = await t.insertRow({ name: "row" });
+      await t.deleteRows({ id }, attacker);
+      expect((await t.getRow({ id }))?.name).toBe("row");
+      expect(t.updateWhereWithOwnership({}, attacker, "delete")).toStrictEqual(
+        { notAuthorized: true }
+      );
+      // write (non-delete) semantics are unchanged
+      expect(t.updateWhereWithOwnership({}, attacker)).toBe(undefined);
+    } finally {
+      await tbl.delete();
+    }
+  });
+});
+
+describe("deleteRows with user group ownership", () => {
+  // user role (80) may read all rows but is above min_role_write (1), so only
+  // rows of their own group may be deleted. The formulas cannot be translated
+  // into a where clause (GHSA-q244-9422-wh27).
+  const roles = { min_role_read: 80, min_role_write: 1 };
+  let projects: Table;
+  let members: Table;
+  let tasks: Table;
+  let notes: Table;
+  let attacker: User;
+  let victim: User;
+
+  const mkProject = async (member: User) => {
+    const id = await projects.insertRow({ name: "project" });
+    // SQLite can reuse the id of a deleted project, drop stale memberships
+    await members.deleteRows({ project: id });
+    await members.insertRow({ user: member.id, project: id });
+    return id;
+  };
+
+  beforeAll(async () => {
+    const mkTable = async (
+      name: string,
+      keys: { [fieldName: string]: string },
+      ownership_formula?: string
+    ) => {
+      const tbl = await Table.create(name, roles);
+      await Field.create({ table: tbl, name: "name", type: "String" });
+      for (const [fieldName, refTable] of Object.entries(keys))
+        await Field.create({
+          table: tbl,
+          name: fieldName,
+          type: `Key to ${refTable}`,
+          attributes: { on_delete: "Cascade" },
+        });
+      if (ownership_formula) await tbl.update({ ownership_formula });
+      const t = Table.findOne({ name });
+      assertIsSet(t);
+      return t;
+    };
+    const groupIds = "user.DelGroupMembers_by_user.map(g=>g.project)";
+    await mkTable("DelGroupProjects", {});
+    members = await mkTable("DelGroupMembers", {
+      user: "users",
+      project: "DelGroupProjects",
+    });
+    const projTbl = Table.findOne({ name: "DelGroupProjects" });
+    assertIsSet(projTbl);
+    await projTbl.update({ ownership_formula: `${groupIds}.includes(id)` });
+    projects = Table.findOne({ name: "DelGroupProjects" })!;
+    tasks = await mkTable("DelGroupTasks", { project: "DelGroupProjects" });
+    notes = await mkTable(
+      "DelGroupNotes",
+      { task: "DelGroupTasks" },
+      `${groupIds}.includes(task?.project)`
+    );
+    attacker = (await User.findOne({ email: "user@foo.com" }))!;
+    victim = (await User.findOne({ email: "staff@foo.com" }))!;
+    expect(attacker.role_id).toBe(80);
+  });
+  afterAll(async () => {
+    for (const tbl of [notes, tasks, members, projects])
+      if (tbl) await tbl.delete();
+  });
+
+  it("only deletes rows of the user's own group", async () => {
+    const victimId = await mkProject(victim);
+    const ownId = await mkProject(attacker);
+    // user group memberships are loaded when the session user is built
+    const user = (await User.findForSession({ id: attacker.id })) as User;
+    // reading is allowed, updating is blocked
+    expect(
+      await projects.getRow({ id: victimId }, { forUser: user })
+    ).toBeTruthy();
+    expect(await projects.updateRow({ name: "x" }, victimId, user)).toBe(
+      "Not authorized"
+    );
+    await projects.deleteRows({ id: victimId }, user);
+    expect(await projects.getRow({ id: victimId })).toBeTruthy();
+    // unrestricted where only removes the user's own rows
+    await projects.deleteRows({}, user);
+    expect(await projects.getRow({ id: victimId })).toBeTruthy();
+    expect(await projects.getRow({ id: ownId })).toBe(null);
+  });
+
+  it("evaluates group formulas that use join fields", async () => {
+    const mkNote = async (member: User) => {
+      const project = await mkProject(member);
+      const task = await tasks.insertRow({ name: "task", project });
+      return await notes.insertRow({ name: "note", task });
+    };
+    const victimId = await mkNote(victim);
+    const ownId = await mkNote(attacker);
+    const user = (await User.findForSession({ id: attacker.id })) as User;
+    await notes.deleteRows({ id: victimId }, user);
+    expect(await notes.getRow({ id: victimId })).toBeTruthy();
+    await notes.deleteRows({ id: ownId }, user);
+    expect(await notes.getRow({ id: ownId })).toBe(null);
+  });
+});

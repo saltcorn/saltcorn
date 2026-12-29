@@ -357,18 +357,13 @@ const getApp = async (opts = {}) => {
         const mu =
           (await User.findByApiToken(token)) ||
           (await User.findOne({ api_token: token }));
-        if (mu && !mu.disabled && token && token.length > 5)
-          return done(
-            null,
-            {
-              email: mu.email,
-              id: mu.id,
-              role_id: mu.role_id,
-              language: mu.language,
-              tenant: db.getTenantSchema(),
-            },
-            { scope: "all" }
-          );
+        // load the user like a password login does, ownership formulas can
+        // need user groups or join fields
+        const u =
+          mu && !mu.disabled && token && token.length > 5
+            ? await User.findForSession({ id: mu.id })
+            : false;
+        if (u) return done(null, u.session_object, { scope: "all" });
         else {
           return done(null, { role_id: 100 });
         }

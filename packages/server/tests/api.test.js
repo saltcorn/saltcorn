@@ -15,6 +15,7 @@ import { tmpdir } from "os";
 import {
   getStaffLoginCookie,
   getAdminLoginCookie,
+  getUserLoginCookie,
   resetToFixtures,
   respondJsonWith,
   succeedJsonWith,
@@ -1445,6 +1446,181 @@ describe("API insert with ownership_formula", () => {
     } finally {
       await notes.delete();
     }
+  });
+});
+
+describe("API delete with ownership at the min_role_write boundary", () => {
+  // attacker role 80 == min_role_write but > min_role_read (40): may only
+  // delete rows they own.
+  const setup = async (tableName, useFormula) => {
+    const tbl = await Table.create(tableName, {
+      min_role_read: 40,
+      min_role_write: 80,
+    });
+    await Field.create({ table: tbl, name: "name", type: "String" });
+    if (useFormula) {
+      await Field.create({ table: tbl, name: "author_id", type: "Integer" });
+      await tbl.update({ ownership_formula: "user.id === author_id" });
+    } else {
+      const ofield = await Field.create({
+        table: tbl,
+        name: "owner",
+        type: "Key to users",
+      });
+      await tbl.update({ ownership_field_id: ofield.id });
+    }
+    const t = Table.findOne({ name: tableName });
+    const attacker = await User.findOne({ email: "user@foo.com" });
+    const victim = await User.findOne({ email: "staff@foo.com" });
+    expect(attacker.role_id).toBe(80);
+    const ownerKey = useFormula ? "author_id" : "owner";
+    const victimId = await t.insertRow({
+      name: "victim",
+      [ownerKey]: victim.id,
+    });
+    const ownId = await t.insertRow({ name: "own", [ownerKey]: attacker.id });
+    const token = await attacker.getNewAPIToken();
+    const app = await getApp({ disableCsrf: true });
+    return { t, victimId, ownId, token, app };
+  };
+
+  it("POST delete cannot remove another user's row (ownership field)", async () => {
+    const { t, victimId, ownId, token, app } = await setup(
+      "api_del_boundary_field",
+      false
+    );
+    try {
+      await request(app)
+        .post(`/api/api_del_boundary_field/delete/${victimId}`)
+        .set("Authorization", "Bearer " + token);
+      expect((await t.getRow({ id: victimId }))?.name).toBe("victim");
+
+      await request(app)
+        .post(`/api/api_del_boundary_field/delete/${ownId}`)
+        .set("Authorization", "Bearer " + token)
+        .expect(succeedJsonWith((r) => r === true));
+      expect(await t.getRow({ id: ownId })).toBe(null);
+    } finally {
+      await t.delete();
+    }
+  });
+
+  it("DELETE cannot remove another user's row (ownership formula)", async () => {
+    const { t, victimId, ownId, token, app } = await setup(
+      "api_del_boundary_formula",
+      true
+    );
+    try {
+      await request(app)
+        .delete(`/api/api_del_boundary_formula/${victimId}`)
+        .set("Authorization", "Bearer " + token);
+      expect((await t.getRow({ id: victimId }))?.name).toBe("victim");
+
+      await request(app)
+        .delete(`/api/api_del_boundary_formula/${ownId}`)
+        .set("Authorization", "Bearer " + token)
+        .expect(succeedJsonWith((r) => r === true));
+      expect(await t.getRow({ id: ownId })).toBe(null);
+    } finally {
+      await t.delete();
+    }
+  });
+});
+
+describe("API delete with user group ownership", () => {
+  // role 80 may read all rows but is above min_role_write (1), so only rows of
+  // the user's own group may be deleted (GHSA-q244-9422-wh27)
+  let projects;
+  let members;
+  let attacker;
+  let victim;
+
+  const mkProject = async (member) => {
+    const id = await projects.insertRow({ name: "project" });
+    // SQLite can reuse the id of a deleted project, drop stale memberships
+    await members.deleteRows({ project: id });
+    await members.insertRow({ user: member.id, project: id });
+    return id;
+  };
+
+  beforeAll(async () => {
+    const roles = { min_role_read: 80, min_role_write: 1 };
+    const ptbl = await Table.create("api_del_projects", roles);
+    await Field.create({ table: ptbl, name: "name", type: "String" });
+    const mtbl = await Table.create("api_del_members", roles);
+    await Field.create({ table: mtbl, name: "user", type: "Key to users" });
+    await Field.create({
+      table: mtbl,
+      name: "project",
+      type: "Key to api_del_projects",
+      attributes: { on_delete: "Cascade" },
+    });
+    await ptbl.update({
+      ownership_formula:
+        "user.api_del_members_by_user.map(g=>g.project).includes(id)",
+    });
+    projects = Table.findOne({ name: "api_del_projects" });
+    members = Table.findOne({ name: "api_del_members" });
+    attacker = await User.findOne({ email: "user@foo.com" });
+    victim = await User.findOne({ email: "staff@foo.com" });
+    expect(attacker.role_id).toBe(80);
+  });
+  afterAll(async () => {
+    if (members) await members.delete();
+    if (projects) await projects.delete();
+  });
+
+  const routes = {
+    "DELETE /api/:table/:id": (app, id) =>
+      request(app).delete(`/api/api_del_projects/${id}`),
+    "POST /api/:table/delete/:id": (app, id) =>
+      request(app).post(`/api/api_del_projects/delete/${id}`),
+  };
+  for (const [route, send] of Object.entries(routes)) {
+    it(`${route} only removes rows of the user's group`, async () => {
+      const victimId = await mkProject(victim);
+      const ownId = await mkProject(attacker);
+      const app = await getApp({ disableCsrf: true });
+      // log in last, memberships are loaded into the session user
+      const loginCookie = await getUserLoginCookie();
+      await send(app, victimId).set("Cookie", loginCookie);
+      expect(await projects.getRow({ id: victimId })).toBeTruthy();
+
+      await send(app, ownId)
+        .set("Cookie", loginCookie)
+        .expect(succeedJsonWith((r) => r === true));
+      expect(await projects.getRow({ id: ownId })).toBe(null);
+    });
+
+    it(`${route} with an API token only removes rows of the user's group`, async () => {
+      const victimId = await mkProject(victim);
+      const ownId = await mkProject(attacker);
+      const token = await attacker.getNewAPIToken();
+      const app = await getApp({ disableCsrf: true });
+      await send(app, victimId).set("Authorization", "Bearer " + token);
+      expect(await projects.getRow({ id: victimId })).toBeTruthy();
+
+      await send(app, ownId)
+        .set("Authorization", "Bearer " + token)
+        .expect(succeedJsonWith((r) => r === true));
+      expect(await projects.getRow({ id: ownId })).toBe(null);
+    });
+  }
+
+  it("update with an API token only changes rows of the user's group", async () => {
+    const victimId = await mkProject(victim);
+    const ownId = await mkProject(attacker);
+    const token = await attacker.getNewAPIToken();
+    const app = await getApp({ disableCsrf: true });
+    const update = (id) =>
+      request(app)
+        .post(`/api/api_del_projects/${id}`)
+        .set("Authorization", "Bearer " + token)
+        .send({ name: "changed" });
+    await update(victimId).expect(400);
+    expect((await projects.getRow({ id: victimId })).name).toBe("project");
+    await update(ownId).expect(200);
+    expect((await projects.getRow({ id: ownId })).name).toBe("changed");
   });
 });
 
