@@ -18,6 +18,7 @@ import {
   asyncMap,
   structuredClone,
   InvalidConfiguration,
+  NotAuthorized,
   mergeIntoWhere,
   isWeb,
   hashState,
@@ -70,6 +71,7 @@ import {
   calcfldViewConfig,
   getActionConfigFields,
   run_action_column,
+  check_layout_role,
   readState,
   add_free_variables_to_joinfields,
   stateToQueryString,
@@ -761,7 +763,7 @@ const run_action = async (
   { actionQuery }: GenObj
 ) => {
   const result = await actionQuery();
-  if (result.json.error) {
+  if (result.json.error && !result.skip_crash) {
     Crash.create({ message: result.json.error, stack: "" }, req);
   }
   return result;
@@ -1054,7 +1056,16 @@ export default {
               { forUser: req.user, forPublic: !req.user }
             );
 
+          const is_owner = !!row && table!.is_owner(req.user, row);
+
           if (body.click_action) {
+            await check_layout_role(
+              layout,
+              (s) =>
+                s.type === "container" && s.click_action === body.click_action,
+              req,
+              is_owner
+            );
             let container;
             traverseSync(layout, {
               container(segment: GenObj) {
@@ -1062,7 +1073,8 @@ export default {
                   container = segment;
               },
             });
-            if (!container) return { json: { error: "Action not found" } };
+            if (!container)
+              return { json: { error: "Action not found" }, skip_crash: true };
             const trigger = Trigger.findOne({ name: body.click_action });
             if (!trigger)
               throw new Error(
@@ -1078,6 +1090,14 @@ export default {
             });
             return { json: { success: "ok", ...(result || {}) } };
           }
+          if (!col)
+            return { json: { error: "Action not found" }, skip_crash: true };
+          await check_layout_role(
+            layout,
+            (s) => s.type === "action" && s.rndid === col.rndid,
+            req,
+            is_owner
+          );
           const result = await run_action_column({
             col,
             req,
@@ -1089,7 +1109,10 @@ export default {
           return { json: { success: "ok", ...(result || {}) } };
         },
         ((e: any) => {
-          return { json: { error: e.message || e } };
+          return {
+            json: { error: e.message || e },
+            skip_crash: e instanceof NotAuthorized,
+          };
         }) as any
       );
     },

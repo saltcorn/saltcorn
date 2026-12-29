@@ -327,7 +327,59 @@ const findLayoutBranchWith = (
   }
 };
 
+/**
+ * Is a segment itself (ignoring its ancestors) shown to this role? Mirrors the
+ * role checks made when rendering in @saltcorn/markup/layout
+ */
+const segmentShownToRole = (
+  segment: any,
+  role: number,
+  is_owner: boolean
+): boolean => {
+  if (segment.minRole && role > +segment.minRole) return false;
+  if (
+    segment.type === "container" &&
+    segment.showForRole &&
+    segment.showForRole[role] === false &&
+    !(segment.show_for_owner && is_owner)
+  )
+    return false;
+  return true;
+};
+
+/**
+ * Find out whether a role has access to any segment matching a predicate,
+ * considering the role settings on the segment and on everything containing it.
+ * Library segments must already be resolved.
+ * @returns "absent" if no segment matches, otherwise "shown" or "hidden"
+ */
+const layoutSegmentAccess = (
+  layout: Layout,
+  pred: (segment: any) => boolean,
+  role: number,
+  is_owner: boolean = false
+): "shown" | "hidden" | "absent" => {
+  let result: "shown" | "hidden" | "absent" = "absent";
+  const go = (segment: any, parentShown: boolean) => {
+    if (!segment || typeof segment !== "object" || result === "shown") return;
+    if (Array.isArray(segment)) {
+      segment.forEach((s) => go(s, parentShown));
+      return;
+    }
+    const shown = parentShown && segmentShownToRole(segment, role, is_owner);
+    if (pred(segment)) result = shown ? "shown" : "hidden";
+    go(segment.footer, shown);
+    go(segment.titleRight, shown);
+    go(segment.contents, shown);
+    go(segment.above, shown);
+    go(segment.besides, shown);
+  };
+  go(layout, true);
+  return result;
+};
+
 export {
+  layoutSegmentAccess,
   eachView,
   eachPage,
   getViews,

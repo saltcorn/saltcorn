@@ -286,6 +286,44 @@ describe("page action", () => {
     expect(console.log).toHaveBeenCalled();
     console.log = oldConsoleLog;
   });
+  it("enforces role settings when running action", async () => {
+    const action = (rndid, minRole) => ({
+      type: "action",
+      rndid,
+      minRole,
+      action_name: "run_js_code",
+      configuration: { code: "return {notify: 'ran'}" },
+    });
+    await Page.create({
+      name: "pagewithadminaction",
+      title: "",
+      description: "",
+      min_role: 100,
+      layout: {
+        above: [
+          action("aaa111", 1),
+          {
+            type: "container",
+            showForRole: { 1: true, 40: false, 80: false, 100: false },
+            contents: action("bbb222", 100),
+          },
+        ],
+      },
+      fixed_states: {},
+    });
+    const app = await getApp({ disableCsrf: true });
+    const adminCookie = await getAdminLoginCookie();
+    const staffCookie = await getStaffLoginCookie();
+    for (const rndid of ["aaa111", "bbb222"]) {
+      const url = `/page/pagewithadminaction/action/${rndid}`;
+      await request(app).post(url).expect(401);
+      await request(app).post(url).set("Cookie", staffCookie).expect(401);
+      await request(app)
+        .post(url)
+        .set("Cookie", adminCookie)
+        .expect(succeedJsonWith((r) => r === "ok"));
+    }
+  });
 });
 
 describe("pageedit", () => {

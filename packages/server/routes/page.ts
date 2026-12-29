@@ -20,10 +20,17 @@ import {
   getEligiblePage,
   getRandomPage,
 } from "../routes/utils.js";
-import { isTest, objectToQueryString } from "@saltcorn/data/utils";
+import {
+  isTest,
+  objectToQueryString,
+  NotAuthorized,
+} from "@saltcorn/data/utils";
 import { add_edit_bar, add_results_to_contents } from "../markup/admin.js";
 import { traverseSync } from "@saltcorn/data/models/layout";
-import { run_action_column } from "@saltcorn/data/plugin-helper";
+import {
+  run_action_column,
+  check_layout_role,
+} from "@saltcorn/data/plugin-helper";
 import db from "@saltcorn/data/db";
 import Crash from "@saltcorn/data/models/crash";
 import { Req, Res } from "@saltcorn/types/base_types";
@@ -282,6 +289,11 @@ router.post(
       if (col) {
         try {
           const result = await db.withTransaction(async () => {
+            await check_layout_role(
+              db_page.layout,
+              (s) => s.type === "action" && s.rndid === rndid,
+              req
+            );
             return await run_action_column({
               col,
               referrer: req.get("Referrer"),
@@ -291,6 +303,10 @@ router.post(
           });
           res.json({ success: "ok", ...(result || {}) });
         } catch (e: any) {
+          if (e instanceof NotAuthorized) {
+            res.status(e.httpCode).json({ error: e.message });
+            return;
+          }
           getState()!.log(2, e?.stack);
           await Crash.create(e, req);
           res.status(400).json({ error: e.message || e });
