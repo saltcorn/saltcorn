@@ -5032,9 +5032,47 @@ router.get(
   })
 );
 
+const validateBuildDirName = (buildDirName: any) => {
+  // query params can also be arrays or objects
+  if (typeof buildDirName !== "string") {
+    getState()!.log(4, "Invalid build directory name: not a string");
+    return false;
+  }
+  // ensure characters
+  if (!/^[a-zA-Z0-9_-]+$/.test(buildDirName)) {
+    getState()!.log(
+      4,
+      `Invalid characters in build directory name '${buildDirName}'`
+    );
+    return false;
+  }
+  // ensure format is 'build_1234567890'
+  if (!/^build_\d+$/.test(buildDirName)) {
+    getState()!.log(4, `Invalid build directory name format '${buildDirName}'`);
+    return false;
+  }
+  return true;
+};
+
+const validateBuildDir = (buildDir: any, rootPath: any) => {
+  const resolvedBuildDir = path.resolve(buildDir);
+  const mobileAppDir = path.resolve(rootPath, "mobile_app");
+  if (!resolvedBuildDir.startsWith(mobileAppDir + path.sep)) {
+    getState()!.log(4, `Invalid build directory path '${buildDir}'`);
+    return false;
+  }
+  return true;
+};
+
+/**
+ * Check if one of 'fileNames' exists in a mobile build output directory.
+ * Returns null, without touching the filesystem, if 'outDirName' is not valid.
+ */
 const checkFiles = async (outDirName: any, fileNames: any) => {
+  if (!validateBuildDirName(outDirName)) return null;
   const rootFolder = await File.rootFolder();
   const outDir = path.join(rootFolder.location, "mobile_app", outDirName);
+  if (!validateBuildDir(outDir, rootFolder.location)) return null;
   const unsafeFiles = await Promise.all(
     fs
       .readdirSync(outDir)
@@ -5060,37 +5098,17 @@ router.get(
   isAdmin,
   error_catcher(async (req: Req, res: Res) => {
     const { out_dir_name } = req.query;
-    res.json({
-      finished: await checkFiles(out_dir_name, [`logs.txt`, `error_logs.txt`]),
-    });
+    const finished = await checkFiles(out_dir_name, [
+      `logs.txt`,
+      `error_logs.txt`,
+    ]);
+    if (finished === null) {
+      res.status(400).json({ error: req.__("Invalid build directory name") });
+      return;
+    }
+    res.json({ finished });
   })
 );
-
-const validateBuildDirName = (buildDirName: any) => {
-  // ensure characters
-  if (!/^[a-zA-Z0-9_-]+$/.test(buildDirName)) {
-    getState()!.log(
-      4,
-      `Invalid characters in build directory name '${buildDirName}'`
-    );
-    return false;
-  }
-  // ensure format is 'build_1234567890'
-  if (!/^build_\d+$/.test(buildDirName)) {
-    getState()!.log(4, `Invalid build directory name format '${buildDirName}'`);
-    return false;
-  }
-  return true;
-};
-
-const validateBuildDir = (buildDir: any, rootPath: any) => {
-  const resolvedBuildDir = path.resolve(buildDir);
-  if (!resolvedBuildDir.startsWith(path.join(rootPath, "mobile_app"))) {
-    getState()!.log(4, `Invalid build directory path '${buildDir}'`);
-    return false;
-  }
-  return true;
-};
 
 router.get(
   "/build-mobile-app/result",
