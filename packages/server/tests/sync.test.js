@@ -844,6 +844,69 @@ describe("Upload changes", () => {
       books.min_role_write = 100;
       await books.update(books);
     });
+
+    it("delete at min_role_write boundary respects ownership", async () => {
+      // user@foo.com has role 80 == min_role_write, but > min_role_read
+      const tbl = await Table.create("sync_del_boundary", {
+        min_role_read: 40,
+        min_role_write: 80,
+      });
+      try {
+        await Field.create({ table: tbl, name: "name", type: "String" });
+        const ofield = await Field.create({
+          table: tbl,
+          name: "owner",
+          type: "Key to users",
+        });
+        await tbl.update({ ownership_field_id: ofield.id });
+        await initSyncInfo(["sync_del_boundary"]);
+        const t = Table.findOne({ name: "sync_del_boundary" });
+        const attacker = await User.findOne({ email: "user@foo.com" });
+        const victim = await User.findOne({ email: "staff@foo.com" });
+        expect(attacker.role_id).toBe(80);
+        const victimId = await t.insertRow({
+          name: "victim",
+          owner: victim.id,
+        });
+        const ownId = await t.insertRow({ name: "own", owner: attacker.id });
+
+        const app = await getApp({ disableCsrf: true });
+        const loginCookie = await getUserLoginCookie();
+        const upload = async (id) => {
+          const oldTimestamp = new Date().valueOf();
+          const syncTimeStamp = new Date();
+          const resp = await doUpload(
+            app,
+            loginCookie,
+            syncTimeStamp.valueOf(),
+            oldTimestamp,
+            {
+              sync_del_boundary: {
+                deletes: [{ id, last_modified: syncTimeStamp.valueOf() + 1 }],
+              },
+            }
+          );
+          expect(resp.status).toBe(200);
+          const { syncDir } = resp._body;
+          const result = await getResult(app, loginCookie, syncDir);
+          await cleanSyncDir(app, loginCookie, syncDir);
+          return result;
+        };
+
+        const error = await upload(victimId);
+        expect(error).toEqual({
+          message:
+            "Unable to delete in 'sync_del_boundary': Some rows were not deleted",
+        });
+        expect((await t.getRow({ id: victimId }))?.name).toBe("victim");
+
+        const okResult = await upload(ownId);
+        expect(okResult.translatedIds).toBeDefined();
+        expect(await t.getRow({ id: ownId })).toBe(null);
+      } finally {
+        await tbl.delete();
+      }
+    });
   } else
     it("only pq support", () => {
       expect(true).toBe(true);

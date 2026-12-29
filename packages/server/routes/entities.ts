@@ -76,6 +76,36 @@ export default router;
 const stripLeadingSlash = (path = "") =>
   path.startsWith("/") ? path.slice(1) : path;
 
+const minRoleConfigByType = new Map<any, string>([
+  ["table", "min_role_edit_tables"],
+  ["view", "min_role_edit_views"],
+  ["page", "min_role_edit_pages"],
+  ["trigger", "min_role_edit_triggers"],
+  ["user", "min_role_edit_users"],
+]);
+
+/**
+ * Can the requesting user edit entities of this type? Mirrors the guards on the
+ * dedicated routes for each type. The routes in this file handle several entity
+ * types, so their route-level guard is not sufficient on its own.
+ * Modules, packs and unknown types are admin only.
+ */
+const canEditEntityType = (req: Req, type: any): boolean => {
+  const role_id = req.user?.role_id;
+  if (!role_id) return false;
+  if (role_id === 1) return true;
+  const cfg = minRoleConfigByType.get(type);
+  return !!cfg && getState()!.getConfig(cfg, 1) >= role_id;
+};
+
+const assertCanEditEntityType = (req: Req, type: any) => {
+  if (!canEditEntityType(req, type)) throw new Error(req.__("Not authorized"));
+};
+
+// Bulk deletion order: entities are deleted before those they depend on, so
+// that a table can be deleted together with its views and triggers
+const bulkDeleteOrder = ["view", "page", "trigger", "table", "module", "user"];
+
 /**
  * Get additional entities (modules, users)
  */
@@ -88,7 +118,9 @@ const getExtendedEntites = async (
   const entities: any[] = [];
   const can_reset = getState()!.getConfig("smtp_host", "") !== "";
 
-  const users = (await User.find({}, { cached: true }))!;
+  const users = canEditEntityType(req, "user")
+    ? (await User.find({}, { cached: true }))!
+    : [];
   users.forEach((u: any) => {
     entities.push({
       type: "user",
@@ -707,6 +739,7 @@ router.get(
     };
 
     for (const entity of entities) {
+      if (!canEditEntityType(req, entity.type)) continue;
       const keyById = `${entity.type}:${entity.id}`;
       try {
         if (entity.type === "table") {
@@ -1525,15 +1558,36 @@ router.post(
       return Number.isNaN(num) ? null : num;
     };
 
-    for (const item of items) {
+    const sortedItems = [...items].sort(
+      (a: any, b: any) =>
+        bulkDeleteOrder.indexOf(a?.type) - bulkDeleteOrder.indexOf(b?.type)
+    );
+    for (const item of sortedItems) {
       const type = item?.type;
       const id = asNumber(item?.id);
       const name = item?.name;
       const key = item?.key;
       try {
+        assertCanEditEntityType(req, type);
         if (type === "table" && id) {
           const table = Table.findOne({ id })!;
           if (!table) throw new Error("Table not found");
+          if (table.name === "users")
+            throw new Error(req.__("Cannot delete users table"));
+          const views = await View.find({ table_id: table.id });
+          if (views.length)
+            throw new Error(
+              `${table.name} has views. Delete these first: ${views
+                .map((v: any) => v.name)
+                .join(", ")}`
+            );
+          const triggers = Trigger.find({ table_id: table.id });
+          if (triggers.length)
+            throw new Error(
+              `${table.name} has triggers. Delete these first: ${triggers
+                .map((t: any) => t.name)
+                .join(", ")}`
+            );
           await table.delete(false);
           if (key) deletedKeys.push(key);
         } else if (type === "view" && id) {
@@ -1563,12 +1617,29 @@ router.post(
           } else {
             const plugin = (await Plugin.findOne({ name }))!;
             if (!plugin) throw new Error("Plugin not found");
+            const depviews = await plugin.dependant_views();
+            if (
+              depviews.length &&
+              !getState()!.getConfig("development_mode", false)
+            )
+              throw new Error(
+                req.__(
+                  `Cannot remove module: views %s depend on it`,
+                  depviews.join()
+                )
+              );
             await plugin.delete();
           }
           if (key) deletedKeys.push(key);
         } else if (type === "user" && id) {
           const user = (await User.findOne({ id }))!;
           if (!user) throw new Error("User not found");
+          if (user.role_id < req.user!.role_id)
+            throw new Error(req.__("Not authorized"));
+          // Keeping the caller's account also ensures that the users table is
+          // never emptied, which would re-open /auth/create_first_user
+          if (user.id === req.user!.id)
+            throw new Error(req.__("Cannot delete your own account"));
           await user.delete();
           if (key) deletedKeys.push(key);
         } else {
@@ -1630,6 +1701,14 @@ router.post(
     }
     const tag = (await Tag.findOne({ id: tagIdNum }))!;
     if (!tag) return res.status(404).json({ error: "Tag not found" });
+    if (
+      items.some(
+        (item: any) =>
+          idField(item?.type) &&
+          !canEditEntityType(req, item.type.replace(/s$/, ""))
+      )
+    )
+      return res.status(403).json({ error: req.__("Not authorized") });
     for (const item of items) {
       const field = idField(item?.type);
       const id = Number(item?.id);
@@ -1673,6 +1752,7 @@ router.post(
       const id = (Number.isNaN(idNum) ? null : idNum) as number;
       const key = item?.key;
       try {
+        assertCanEditEntityType(req, type);
         if (type === "table") {
           const table =
             (id !== null ? Table.findOne({ id }) : null) ||
@@ -1723,6 +1803,9 @@ router.post(
   error_catcher(async (req: Req, res: Res) => {
     const items = Array.isArray(req.body.items) ? req.body.items : [];
     if (!items.length) return res.status(400).json({ error: "No items" });
+    // definitions can hold secrets, e.g. module configuration and deploy keys
+    if (items.some((item: any) => !canEditEntityType(req, item?.type)))
+      return res.status(403).json({ error: req.__("Not authorized") });
 
     const pack: any = {
       tables: [],

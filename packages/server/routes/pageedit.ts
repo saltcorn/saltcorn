@@ -10,7 +10,7 @@ import Field from "@saltcorn/data/models/field";
 import Table from "@saltcorn/data/models/table";
 import Page from "@saltcorn/data/models/page";
 import PageGroup from "@saltcorn/data/models/page_group";
-import { div, a, iframe, script, p } from "@saltcorn/markup/tags";
+import { div, a, iframe, p } from "@saltcorn/markup/tags";
 import { getState } from "@saltcorn/data/db/state";
 import User from "@saltcorn/data/models/user";
 import Workflow from "@saltcorn/data/models/workflow";
@@ -637,6 +637,13 @@ const getEditPageWithHtmlFile = async (req: Req, res: Res, page: any) => {
   const htmlFile = page.html_file;
   const iframeId = "page_preview_iframe";
   const updateBttnId = "addnUpdBtn";
+  // The preview may be sandboxed (cross-origin), so this page can't reload or
+  // measure it. The v parameter bypasses the browser cache after an update.
+  // encodeURIComponent leaves ' as is, but the url is used in a js string
+  const previewUrl = `/files/serve/${encodeURIComponent(htmlFile).replace(
+    /'/g,
+    "%27"
+  )}`;
   const file = (await File.findOne(htmlFile))!;
   if (!file) {
     req.flash("error", req.__("File not found"));
@@ -666,7 +673,7 @@ const getEditPageWithHtmlFile = async (req: Req, res: Res, page: any) => {
         id: updateBttnId,
         class: "btn btn-primary",
         onclick: `saveAndContinue(this, () => {
-          document.getElementById('${iframeId}').contentWindow.location.reload();
+          document.getElementById('${iframeId}').src = '${previewUrl}?v=' + Date.now();
           document.getElementById('${updateBttnId}').disabled = true;
         })`,
         disabled: true,
@@ -688,17 +695,9 @@ const getEditPageWithHtmlFile = async (req: Req, res: Res, page: any) => {
         contents: [
           iframe({
             id: iframeId,
-            src: `/files/serve/${encodeURIComponent(htmlFile)}`,
+            src: `${previewUrl}?v=${Date.now()}`,
+            style: "width: 100%; height: 600px;",
           }),
-          script(`
-            const iframe = document.getElementById("${iframeId}");
-            iframe.onload = () => {
-              const _iframe = document.getElementById("${iframeId}");
-              if (_iframe.contentWindow.document.body) {
-                _iframe.width = _iframe.contentWindow.document.body.scrollWidth;
-                _iframe.height = _iframe.contentWindow.document.body.scrollHeight;
-              }
-            }`),
         ],
       },
     ],

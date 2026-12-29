@@ -141,6 +141,20 @@ describe("page create", () => {
       .expect(toInclude("Land here"));
   });
 
+  it("previews the html file without accessing the iframe content", async () => {
+    const app = await getApp({ disableCsrf: true });
+    const res = await request(app)
+      .get("/pageedit/edit/new_page_with_html_file")
+      .set("Cookie", await getAdminLoginCookie());
+    expect(res.status).toBe(200);
+    // the preview is sandboxed for the owner of the file
+    expect(res.text).not.toContain("contentWindow");
+    expect(res.text).toMatch(
+      /<iframe[^>]*src="\/files\/serve\/[^"]*fixed_page\.html\?v=\d+"/
+    );
+    expect(res.text).toMatch(/fixed_page\.html\?v=(&#39;|') \+ Date\.now\(\)/);
+  });
+
   it("does not find the html file for staff or public", async () => {
     const app = await getApp({ disableCsrf: true });
     await request(app)
@@ -271,6 +285,44 @@ describe("page action", () => {
       .expect(succeedJsonWith((r) => r === "ok"));
     expect(console.log).toHaveBeenCalled();
     console.log = oldConsoleLog;
+  });
+  it("enforces role settings when running action", async () => {
+    const action = (rndid, minRole) => ({
+      type: "action",
+      rndid,
+      minRole,
+      action_name: "run_js_code",
+      configuration: { code: "return {notify: 'ran'}" },
+    });
+    await Page.create({
+      name: "pagewithadminaction",
+      title: "",
+      description: "",
+      min_role: 100,
+      layout: {
+        above: [
+          action("aaa111", 1),
+          {
+            type: "container",
+            showForRole: { 1: true, 40: false, 80: false, 100: false },
+            contents: action("bbb222", 100),
+          },
+        ],
+      },
+      fixed_states: {},
+    });
+    const app = await getApp({ disableCsrf: true });
+    const adminCookie = await getAdminLoginCookie();
+    const staffCookie = await getStaffLoginCookie();
+    for (const rndid of ["aaa111", "bbb222"]) {
+      const url = `/page/pagewithadminaction/action/${rndid}`;
+      await request(app).post(url).expect(401);
+      await request(app).post(url).set("Cookie", staffCookie).expect(401);
+      await request(app)
+        .post(url)
+        .set("Cookie", adminCookie)
+        .expect(succeedJsonWith((r) => r === "ok"));
+    }
   });
 });
 

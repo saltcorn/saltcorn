@@ -33,6 +33,7 @@ import File from "@saltcorn/data/models/file";
 import passport from "passport";
 import path from "path";
 import s3storage from "../s3storage.js";
+import { serveStoredFile } from "./serve_file.js";
 import { getSafeSaltcornCmd } from "@saltcorn/data/utils";
 import { spawn } from "child_process";
 import { tmpdir } from "os";
@@ -250,26 +251,26 @@ router.get(
       "api-bearer",
       { session: false },
       async function (err: any, user: any, info: any) {
-        const role = req?.user?.role_id || user?.role_id || 100;
-        const user_id = req?.user?.id || user?.id;
-        const serve_path = path.join(...req.params.serve_path);
-        const file = (await File.findOne(serve_path))!;
-        if (
-          file &&
-          (role <= file.min_role_read || (user_id && user_id === file.user_id))
-        ) {
-          if (file.s3_store) {
-            await s3storage.redirectToObject(file, res, false);
-            return;
+        // passport does not handle a rejected callback, the request would hang
+        try {
+          const role = req?.user?.role_id || user?.role_id || 100;
+          const user_id = req?.user?.id || user?.id;
+          const serve_path = path.join(...req.params.serve_path);
+          const file = (await File.findOne(serve_path))!;
+          if (
+            file &&
+            (role <= file.min_role_read || (user_id && user_id === file.user_id))
+          ) {
+            if (file.s3_store) {
+              await s3storage.redirectToObject(file, res, false);
+              return;
+            }
+            await serveStoredFile(file, res, user_id);
+          } else {
+            res.status(404).json({ error: req.__("Not found") });
           }
-          res.type(file.mimetype);
-          const cacheability =
-            file.min_role_read === 100 ? "public" : "private";
-          const maxAge = getState()!.getConfig("files_cache_maxage", 86400);
-          res.set("Cache-Control", `${cacheability}, max-age=${maxAge}`);
-          res.sendFile(file.location, { dotfiles: "allow" });
-        } else {
-          res.status(404).json({ error: req.__("Not found") });
+        } catch (e) {
+          next(e);
         }
       }
     )(req, res, next);

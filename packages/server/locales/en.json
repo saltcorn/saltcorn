@@ -460,6 +460,7 @@
 	"Add constraint": "Add constraint",
 	"Add constraint to %s": "Add constraint to %s",
 	"Cannot delete users table": "Cannot delete users table",
+	"Cannot delete your own account": "Cannot delete your own account",
 	"Test run": "Test run",
 	"Test run output": "Test run output",
 	"Run %s": "Run %s",
@@ -2170,5 +2171,6 @@
 	"Changed": "Changed",
 	"(not set)": "(not set)",
 	"(removed)": "(removed)",
-	"Not a valid summary field": "Not a valid summary field"
+	"Not a valid summary field": "Not a valid summary field",
+	"User must have this role or higher to run the row click action": "User must have this role or higher to run the row click action"
 }

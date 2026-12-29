@@ -203,6 +203,9 @@ const isDate = function (date: Date): boolean {
   return moment(date, dateFormats, true).isValid();
 };
 
+/** Current user's role id as set by withRlsUser; unset means admin (1). */
+const RLS_ROLE_GUC = `(select coalesce(nullif(current_setting('app.current_user_role', true), '')::integer, 1))`;
+
 /**
  * A class representing database tables and their properties.
  *
@@ -667,7 +670,7 @@ class Table implements AbstractTable {
 
     // Separate policies for read and write so the write threshold cannot
     // widen SELECT visibility via PG's OR-of-permissive-policies rule.
-    const roleGuc = `(select coalesce(nullif(current_setting('app.current_user_role', true), '')::integer, 1))`;
+    const roleGuc = RLS_ROLE_GUC;
     await db.query(`
       CREATE POLICY sc_rls_elevated ON ${tbl}
       FOR SELECT
@@ -678,24 +681,58 @@ class Table implements AbstractTable {
     // UPDATE: both USING (filter old row) and WITH CHECK (validate new row).
     // DELETE: only USING (no new row, WITH CHECK not allowed).
     await db.query(`DROP POLICY IF EXISTS sc_rls_elevated_write_ins ON ${tbl}`);
-    await db.query(`DROP POLICY IF EXISTS sc_rls_elevated_write_upd ON ${tbl}`);
-    await db.query(`DROP POLICY IF EXISTS sc_rls_elevated_write_del ON ${tbl}`);
     await db.query(`
       CREATE POLICY sc_rls_elevated_write_ins ON ${tbl}
       FOR INSERT
       WITH CHECK (${roleGuc} <= ${this.min_role_write})
     `);
+    await this.createRlsModifyPolicies(tbl);
+  }
+
+  /**
+   * (Re)create the elevated UPDATE and DELETE policies.
+   * A role may only modify rows it does not own if it can both read and write
+   * all rows (same rule as updateRow/deleteRows). PG only applies the SELECT
+   * policy to UPDATE/DELETE when they read columns (e.g. in a WHERE clause),
+   * so an unfiltered statement would otherwise bypass the read threshold.
+   * @param tbl - schema-qualified, quoted table name
+   */
+  private async createRlsModifyPolicies(tbl: string): Promise<void> {
+    const roleGuc = RLS_ROLE_GUC;
+    await db.query(`DROP POLICY IF EXISTS sc_rls_elevated_write_upd ON ${tbl}`);
+    await db.query(`DROP POLICY IF EXISTS sc_rls_elevated_write_del ON ${tbl}`);
     await db.query(`
       CREATE POLICY sc_rls_elevated_write_upd ON ${tbl}
       FOR UPDATE
-      USING     (${roleGuc} <= ${this.min_role_write})
-      WITH CHECK (${roleGuc} <= ${this.min_role_write})
+      USING     (${roleGuc} <= ${this.min_role_modify_any})
+      WITH CHECK (${roleGuc} <= ${this.min_role_modify_any})
     `);
     await db.query(`
       CREATE POLICY sc_rls_elevated_write_del ON ${tbl}
       FOR DELETE
-      USING     (${roleGuc} <= ${this.min_role_write})
+      USING     (${roleGuc} <= ${this.min_role_modify_any})
     `);
+  }
+
+  /**
+   * Recreate only the elevated UPDATE and DELETE policies of a table that
+   * already has RLS policies, leaving the owner/SELECT/INSERT policies and
+   * rls_enabled untouched. Used by migrations to upgrade existing policies.
+   * @returns true if the policies were recreated, false if skipped
+   */
+  async refreshRlsModifyPolicies(): Promise<boolean> {
+    if (!db.supports_row_level_security || !this.rls_enabled) return false;
+    const schema = db.getTenantSchema();
+    const { rows } = await db.query(
+      `SELECT 1 FROM pg_policies
+       WHERE schemaname = $1 AND tablename = $2
+         AND policyname = 'sc_rls_elevated_write_del'`,
+      [schema, this.name]
+    );
+    if (!rows.length) return false;
+    const tbl = `${db.getTenantSchemaPrefix()}"${sqlsanitize(this.name)}"`;
+    await this.createRlsModifyPolicies(tbl);
+    return true;
   }
 
   /**
@@ -1193,21 +1230,37 @@ class Table implements AbstractTable {
   }
 
   /**
+   * Role threshold at or below which a user may update or delete any row
+   * (not only owned rows): the user must be allowed to both read and write
+   * all rows; otherwise ownership is enforced. Used by deleteRows (updateRow
+   * applies the same rule inline) and by the RLS UPDATE/DELETE policies.
+   */
+  private get min_role_modify_any(): number {
+    return Math.min(this.min_role_read, this.min_role_write);
+  }
+
+  /**
    * update Where with Ownership
    * @param where
    * @param fields
    * @param user
-   * @param forRead
+   * @param forRead true for read access, "delete" for row deletion,
+   *   falsy for other write access
    */
   updateWhereWithOwnership(
     where: Where,
     user?: AbstractUser,
-    forRead?: boolean
+    forRead?: boolean | "delete"
   ): { notAuthorized?: boolean } | undefined {
     let use_user = (this.constructor as typeof Table).fixed_user || user;
 
     const role = use_user?.role_id;
-    const min_role = forRead ? this.min_role_read : this.min_role_write;
+    const min_role =
+      forRead === "delete"
+        ? this.min_role_modify_any
+        : forRead
+          ? this.min_role_read
+          : this.min_role_write;
     if (
       role &&
       role > min_role &&
@@ -1388,7 +1441,7 @@ class Table implements AbstractTable {
 
       if (
         !this.canEnforceRls() &&
-        this.updateWhereWithOwnership(where, use_user)?.notAuthorized
+        this.updateWhereWithOwnership(where, use_user, "delete")?.notAuthorized
       ) {
         const state = nsState.getState()!;
         state.log(4, `Not authorized to deleteRows in table ${this.name}.`);
@@ -1404,11 +1457,23 @@ class Table implements AbstractTable {
         },
         { cached: true }
       );
-      // Join fields needed to snapshot ownership_formula values into sync_info.
-      // Computed once here; used either via the existing rows fetch (if it runs)
-      // or via a separate minimal fetch in the else branch below.
+      // Ownership formula must be re-checked on each row to be deleted when
+      // the user may not delete all rows (the where merge is best-effort).
+      const checkFormulaOwnership = !!(
+        !this.canEnforceRls() &&
+        use_user &&
+        use_user.role_id > this.min_role_modify_any &&
+        this.ownership_formula
+      );
+      // Join fields needed to evaluate ownership_formula and to snapshot its
+      // values into sync_info. Computed once here; used either via the
+      // existing rows fetch (if it runs) or via a separate minimal fetch in
+      // the else branch below.
       const ownershipJoinFields: JoinFields = {};
-      if (this.has_sync_info && this.ownership_formula) {
+      if (
+        (this.has_sync_info || checkFormulaOwnership) &&
+        this.ownership_formula
+      ) {
         add_free_variables_to_joinfields(
           freeVariables(this.ownership_formula),
           ownershipJoinFields,
@@ -1417,18 +1482,15 @@ class Table implements AbstractTable {
       }
 
       let rows: any;
-      if (
-        calc_agg_fields.length ||
-        (use_user &&
-          use_user.role_id > this.min_role_write &&
-          this.ownership_formula)
-      ) {
+      if (calc_agg_fields.length || checkFormulaOwnership) {
         rows = await this.getJoinedRows({
           where,
           forUser: use_user,
           forPublic: use_user?.role_id === 100,
           joinFields: ownershipJoinFields,
         });
+        if (checkFormulaOwnership)
+          rows = rows.filter((row: Row) => this.is_owner(use_user, row));
       }
 
       const deleteFileFields = fields.filter(

@@ -29,7 +29,6 @@ const {
   td,
   tbody,
   iframe,
-  script,
   text_attr,
   form,
 } = tags;
@@ -1007,22 +1006,12 @@ const render = ({
     } else throw new Error("unknown layout segment" + JSON.stringify(segment));
   }
   if (instanceOWithHtmlFile(layout)) {
-    const rndid = `iframe_${Math.floor(Math.random() * 16777215).toString(16)}`;
-    return `${iframe({
-      id: rndid,
+    // the file may be served sandboxed (cross-origin), so its content can't be
+    // measured to size the iframe
+    return iframe({
       src: `/files/serve/${encodeURIComponent(layout.html_file)}`,
-    })} ${script(`
-    (() => {
-      const iframe = document.getElementById("${rndid}");
-      iframe.onload = () => {
-        const _iframe = document.getElementById("${rndid}");
-        if (_iframe.contentWindow.document.body) {
-          _iframe.width = _iframe.contentWindow.document.body.scrollWidth;
-          _iframe.height = _iframe.contentWindow.document.body.scrollHeight;
-        }
-      }
-    })();
-    `)}`;
+      style: "width: 100%; height: 600px;",
+    });
   }
   if (req && req.generate_email)
     return renderMJML({

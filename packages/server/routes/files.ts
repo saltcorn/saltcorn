@@ -50,7 +50,7 @@ import path from "path";
 import { ZipBuilder } from "@saltcorn/admin-models/models/zip";
 import _am_backup from "@saltcorn/admin-models/models/backup";
 const { extract } = _am_backup;
-import createDOMPurify from "dompurify";
+import { serveStoredFile, setFileCacheControl } from "./serve_file.js";
 import { Req, Res } from "@saltcorn/types/base_types";
 /**
  * @type {object}
@@ -431,32 +431,7 @@ router.get(
         await s3storage.redirectToObject(file, res, false);
         return;
       }
-      if (
-        (file.mimetype === "text/html" ||
-          file.mimetype === "application/xhtml+xml") &&
-        !getState()!.getConfig("file_serve_html") &&
-        user_id !== file.user_id
-      )
-        res.type("text/plain");
-      else res.type(file.mimetype);
-      const cacheability = file.min_role_read === 100 ? "public" : "private";
-      const maxAge = getState()!.getConfig("files_cache_maxage", 86400);
-      res.set("Cache-Control", `${cacheability}, max-age=${maxAge}`);
-      if (
-        file.mimetype === "image/svg+xml" ||
-        file.mimetype === "application/mathml+xml"
-      ) {
-        // jsdom is heavy to load (~130ms) and only needed for svg/mathml
-        // sanitization, so require it lazily rather than at module load.
-        const { JSDOM } = require("jsdom");
-        const window = new JSDOM("").window;
-        const DOMPurify = createDOMPurify(window);
-        const contents = await fs.promises.readFile(file.location, "utf-8");
-        const clean = DOMPurify.sanitize(contents);
-        res.send(clean);
-        return;
-      }
-      res.sendFile(file.location, { dotfiles: "allow" });
+      await serveStoredFile(file, res, user_id);
     } else {
       getState()!.log(
         5,
@@ -495,37 +470,17 @@ router.get(
         await s3storage.redirectToObject(file, res, false);
         return;
       }
-      if (
-        (file.mimetype === "text/html" ||
-          file.mimetype === "application/xhtml+xml") &&
-        !getState()!.getConfig("file_serve_html")
-      )
-        res.type("text/plain");
-      else res.type(file.mimetype);
-
-      const cacheability = file.min_role_read === 100 ? "public" : "private";
-      res.set("Cache-Control", `${cacheability}, max-age=86400`);
       const width = strictParseInt(width_str);
       const height =
         height_str && height_str !== "0" ? strictParseInt(height_str) : null;
-      if (
-        file.mimetype === "image/svg+xml" ||
-        file.mimetype === "application/mathml+xml"
-      ) {
-        // jsdom is heavy to load (~130ms) and only needed for svg/mathml
-        // sanitization, so require it lazily rather than at module load.
-        const { JSDOM } = require("jsdom");
-        const window = new JSDOM("").window;
-        const DOMPurify = createDOMPurify(window);
-        const contents = await fs.promises.readFile(file.location, "utf-8");
-        const clean = DOMPurify.sanitize(contents);
-        res.send(clean);
+      const isRasterImage =
+        file.mime_super === "image" && file.mime_sub !== "svg+xml";
+      if (!width || !isRasterImage) {
+        await serveStoredFile(file, res, user_id);
         return;
       }
-      if (!width) {
-        res.sendFile(file.location, { dotfiles: "allow" });
-        return;
-      }
+      res.type(file.mimetype);
+      setFileCacheControl(file, res);
       const basenm = path.join(
         path.dirname(file.location),
         "_resized_" + path.basename(file.location)

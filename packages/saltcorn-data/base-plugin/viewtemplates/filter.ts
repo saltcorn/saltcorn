@@ -11,6 +11,7 @@ import {
 } from "../../models/layout.js";
 import {
   InvalidConfiguration,
+  NotAuthorized,
   objectToQueryString,
   removeEmptyStrings,
   asyncMap,
@@ -60,6 +61,7 @@ import {
   calcfldViewOptions,
   calcfldViewConfig,
   run_action_column,
+  check_layout_role,
   stateFieldsToWhere,
   getActionConfigFields,
   picked_fields_to_query,
@@ -878,7 +880,7 @@ const run_action = async (
     ? readState(removeEmptyStrings(req.query), table.getFields(), req)
     : {};
   const result = await actionQuery(state, body?.rndid);
-  if (result.json.error) {
+  if (result.json.error && !result.skip_crash) {
     Crash.create({ message: result.json.error, stack: "" }, req);
   }
   return result;
@@ -966,7 +968,7 @@ export default {
   queries: ({
     table_id,
     viewname,
-    configuration: { columns },
+    configuration: { columns, layout },
     req,
     res,
     exttable_name,
@@ -990,9 +992,16 @@ export default {
       const col = columns.find(
         (c: GenObj) => c.type === "Action" && c.rndid === rndid && rndid
       );
+      if (!col)
+        return { json: { error: "Action not found" }, skip_crash: true };
       const table = Table.findOne(table_id)!;
       try {
         return await db.withTransaction(async () => {
+          await check_layout_role(
+            layout,
+            (s) => s.type === "action" && s.rndid === rndid,
+            req
+          );
           if (col.action_row_variable === "each_matching_row") {
             const fields = table.getFields();
             const { joinFields, aggregations } = picked_fields_to_query(
@@ -1051,6 +1060,8 @@ export default {
           }
         });
       } catch (e: any) {
+        if (e instanceof NotAuthorized)
+          return { json: { error: e.message }, skip_crash: true };
         console.error(e);
         return { json: { error: e.message || e } };
       }

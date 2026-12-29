@@ -20,6 +20,7 @@ import Field from "./models/field.js";
 import Table from "./models/table.js";
 import Trigger from "./models/trigger.js";
 import Tag from "./models/tag.js";
+import Library from "./models/library.js";
 
 import db from "./db/index.js";
 const { button, a, text, i, text_attr } = tagsPkg;
@@ -32,6 +33,7 @@ import {
   mergeIntoWhere,
   validSqlId,
   isNode,
+  NotAuthorized,
 } from "./utils.js";
 import {
   jsexprToWhere,
@@ -41,12 +43,16 @@ import {
   freeVariablesInInterpolation,
   add_free_variables_to_aggregations,
 } from "./models/expression.js";
-import { traverseSync } from "./models/layout.js";
+import {
+  traverse,
+  traverseSync,
+  layoutSegmentAccess,
+} from "./models/layout.js";
 import { sqlFun, sqlBinOp } from "@saltcorn/db-common/internal";
 import type { Where, Row } from "@saltcorn/db-common/internal";
 import type { GenObj } from "@saltcorn/types/common_types";
 import type { AbstractUser } from "@saltcorn/types/model-abstracts/abstract_user";
-import type { FieldLike } from "@saltcorn/types/base_types";
+import type { FieldLike, Layout, Req } from "@saltcorn/types/base_types";
 import User from "./models/user.js";
 
 /**
@@ -3404,7 +3410,47 @@ const shoudlRunAsync = (col: GenObj): boolean => {
 };
 
 /**
- * Run Action Column
+ * Does the user making this request satisfy the minimum role of an action?
+ * @param {object} col Action column or layout segment
+ * @param {object} req
+ * @returns {boolean}
+ */
+const action_role_allowed = (
+  col: { minRole?: number | string },
+  req: Req | undefined
+): boolean => !col.minRole || (req?.user?.role_id || 100) <= +col.minRole;
+
+/**
+ * Throw NotAuthorized if the layout hides every segment matching pred from the
+ * user, through a role setting on the segment or on a container around it.
+ * Hiding a segment when rendering does not stop a direct request to run it.
+ *
+ * A segment which is absent from the layout is let through: there is then no
+ * container setting to enforce, and run_action_column checks the action's role.
+ * @param {object} layout
+ * @param {function} pred
+ * @param {object} req
+ * @param {boolean} is_owner does the user own the row
+ */
+const check_layout_role = async (
+  layout: Layout | undefined,
+  pred: (segment: any) => boolean,
+  req: Req,
+  is_owner: boolean = false
+): Promise<void> => {
+  if (!layout) return;
+  const resolved = structuredClone(layout);
+  await traverse(resolved, {
+    library: (segment: any) => Library.resolveSegment(segment, req),
+  });
+  const role = req?.user?.role_id || 100;
+  if (layoutSegmentAccess(resolved, pred, role, is_owner) === "hidden")
+    throw new NotAuthorized("Not authorized");
+};
+
+/**
+ * Run Action Column. Throws NotAuthorized if the user's role does not satisfy
+ * the minimum role of the action
  * @param {object} col
  * @param {object} req
  * @param {...*} rest
@@ -3419,6 +3465,8 @@ const run_action_column = async ({
   req: GenObj;
   [key: string]: any;
 }): Promise<any> => {
+  if (!action_role_allowed(col, req as Req))
+    throw new NotAuthorized("Not authorized");
   let run_async = shoudlRunAsync(col);
   if (run_async && !getState()!.getConfig("enable_dynamic_updates")) {
     run_async = false;
@@ -3735,6 +3783,8 @@ export {
   calcfldViewConfig,
   strictParseInt,
   run_action_column,
+  action_role_allowed,
+  check_layout_role,
   json_list_to_external_table,
   add_free_variables_to_joinfields,
   get_inbound_relation_opts,

@@ -44,6 +44,7 @@ import {
 } from "../../models/expression.js";
 import {
   InvalidConfiguration,
+  NotAuthorized,
   isNode,
   isWeb,
   isTest,
@@ -65,6 +66,7 @@ import {
   stateFieldsToQuery,
   getActionConfigFields,
   run_action_column,
+  check_layout_role,
   add_free_variables_to_joinfields,
   readState,
   displayType,
@@ -1415,7 +1417,7 @@ const run_action = async (
   { actionQuery }: GenObj
 ) => {
   const result = await actionQuery();
-  if (result.json.error) {
+  if (result.json.error && !result.skip_crash) {
     Crash.create({ message: result.json.error, stack: "" }, req);
   }
   return result;
@@ -2417,6 +2419,31 @@ export default {
           )) || {}
         : {};
 
+      // Ownership must come from the stored row, before the values in the
+      // request body are applied to it. As when rendering, the user is
+      // considered the owner of a row that is yet to be created.
+      let is_owner = !body[pk_name];
+      if (body[pk_name] && req.user && Object.keys(row).length) {
+        let owner_row: any = row;
+        // could be optimized: this extra query is only needed if the layout has
+        // a container with show_for_owner
+        if (table.ownership_formula) {
+          const joinFields: GenObj = {};
+          add_free_variables_to_joinfields(
+            freeVariables(table.ownership_formula),
+            joinFields,
+            table.fields
+          );
+          owner_row = await table.getJoinedRow({
+            where: { [pk_name]: body[pk_name] },
+            joinFields,
+            forPublic: !req.user,
+            forUser: req.user,
+          });
+        }
+        is_owner = !!owner_row && table.is_owner(req.user, owner_row);
+      }
+
       table!.fields.forEach((f: any) => {
         if (!f?.validate) return;
         const valres = f.validate(body);
@@ -2433,6 +2460,12 @@ export default {
       try {
         return await db.withTransaction(async () => {
           if (click_action) {
+            await check_layout_role(
+              layout,
+              (s) => s.type === "container" && s.click_action === click_action,
+              req,
+              is_owner
+            );
             let container: any;
             traverseSync(layout, {
               container(segment: any) {
@@ -2461,6 +2494,15 @@ export default {
                 c.onchange_action === onchange_action
             );
             if (!fldCol) return { json: { error: "Field not found" } };
+            await check_layout_role(
+              layout,
+              (s) =>
+                s.type === "field" &&
+                s.field_name === onchange_field &&
+                s.onchange_action === onchange_action,
+              req,
+              is_owner
+            );
             const trigger = Trigger.findOne({ name: onchange_action });
             if (!trigger)
               throw new Error(
@@ -2480,6 +2522,14 @@ export default {
             const col = columns.find(
               (c: any) => c.type === "Action" && c.rndid === rndid && rndid
             );
+            if (!col)
+              return { json: { error: "Action not found" }, skip_crash: true };
+            await check_layout_role(
+              layout,
+              (s) => s.type === "action" && s.rndid === rndid,
+              req,
+              is_owner
+            );
             const result = await run_action_column({
               col,
               req,
@@ -2494,6 +2544,8 @@ export default {
           }
         });
       } catch (e: any) {
+        if (e instanceof NotAuthorized)
+          return { json: { error: e.message }, skip_crash: true };
         console.error(e);
         return { json: { error: e.message || e } };
       }
