@@ -1984,7 +1984,11 @@ class Table implements AbstractTable {
    * // Count number of books with more than 500 pages
    * const numberOfLongBooks = await bookTable.countRows({pages: {gt: 500}})
    * ```
+   *
+   * If `forUser` or `forPublic` is given, only rows that user may read are counted.
+   * Ownership formulas that cannot be converted to a where-expression are not applied.
    * @param where
+   * @param opts
    * @returns {Promise<number>}
    */
   async countRows(
@@ -1993,11 +1997,24 @@ class Table implements AbstractTable {
   ): Promise<number> {
     const use_forUser =
       (this.constructor as typeof Table).fixed_user || opts?.forUser;
+    const { forUser, forPublic, ...selopts } = opts || {};
+    const role = use_forUser ? use_forUser.role_id : forPublic ? 100 : null;
     await Table.resolveRelationFilters(where);
-    if (where) this.normalise_fkey_values(where);
-    return this.withRlsUser(use_forUser, async () =>
-      db.count(this.name, where, opts)
-    );
+    return this.withRlsUser(use_forUser, async () => {
+      const useWhere: Where = { ...(where || {}) };
+      if (
+        !this.canEnforceRls() &&
+        role &&
+        this.updateWhereWithOwnership(
+          useWhere,
+          use_forUser || { role_id: 100 },
+          true
+        )?.notAuthorized
+      )
+        return 0;
+      this.normalise_fkey_values(useWhere);
+      return await db.count(this.name, useWhere, selopts);
+    });
   }
 
   /**
