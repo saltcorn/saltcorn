@@ -834,7 +834,24 @@ class Table implements AbstractTable {
 
     if (this.ownership_formula && this.fields) {
       const f = get_expression_function(this.ownership_formula, this.fields);
-      return !!f(row, use_user);
+      try {
+        return !!f(row, use_user);
+      } catch (e) {
+        // the session of a user who logged in before the formula was set does
+        // not have the user group rows. Not an owner until the next login
+        const lacksUserGroup = [...freeVariables(this.ownership_formula)].some(
+          (fv) => {
+            const [base, key] = fv.split(".");
+            return (
+              base === "user" &&
+              key?.includes("_by_") &&
+              typeof use_user[key] === "undefined"
+            );
+          }
+        );
+        if (lacksUserGroup) return false;
+        throw e;
+      }
     }
     const field_name = this.owner_fieldname();
 
