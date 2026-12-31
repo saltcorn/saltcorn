@@ -1090,6 +1090,63 @@ describe("User group no spaces", () => {
   });
 });
 
+describe("User group formula set after login", () => {
+  it("should not own rows until the user groups are loaded", async () => {
+    const teams = await Table.create("Teams");
+    await Field.create({
+      table: teams,
+      name: "name",
+      type: "String",
+    });
+    const memberships = await Table.create("Memberships");
+    await Field.create({
+      table: memberships,
+      name: "user",
+      type: "Key to users",
+    });
+    await Field.create({
+      table: memberships,
+      name: "team",
+      type: "Key to Teams",
+    });
+    await memberships.update({ is_user_group: true });
+    const teamid = await teams.insertRow({ name: "Red" });
+    const user = await User.findOne({ role_id: 80 });
+    assertIsSet(user);
+    await memberships.insertRow({ team: teamid, user: user.id });
+
+    // log in before there is a formula
+    const loggedIn = await User.findForSession({ id: user.id });
+    assertIsSet(loggedIn);
+    expect(loggedIn.Memberships_by_user).toBe(undefined);
+
+    const inTeam = "user.Memberships_by_user.map(g=>g.team).includes(id)";
+    await teams.update({ ownership_formula: inTeam, min_role_read: 1 });
+    const team = await teams.getRow({ id: teamid });
+    assertIsSet(team);
+    expect(teams.is_owner(loggedIn, team)).toBe(false);
+    expect(await teams.getRows({}, { forUser: loggedIn })).toEqual([]);
+    expect(await teams.getJoinedRows({ where: {}, forUser: loggedIn })).toEqual(
+      []
+    );
+
+    const loggedInAgain = await User.findForSession({ id: user.id });
+    assertIsSet(loggedInAgain);
+    expect(teams.is_owner(loggedInAgain, team)).toBe(true);
+
+    await teams.update({ ownership_formula: `!${inTeam}` });
+    expect(teams.is_owner(loggedIn, team)).toBe(false);
+    await teams.update({ ownership_formula: `id === ${teamid} || ${inTeam}` });
+    expect(teams.is_owner(loggedIn, team)).toBe(true);
+    // other errors in the formula are still reported
+    await teams.update({ ownership_formula: "user.nosuchfield.length > 0" });
+    expect(() => teams.is_owner(loggedIn, team)).toThrow();
+
+    await memberships.delete();
+    await teams.delete();
+  });
+});
+
 describe("User group with spaces in name", () => {
   it("should support user groups", async () => {
     const projects = await Table.create("The Project");
