@@ -300,6 +300,46 @@ function partiallyEvaluate(ast: any, extraCtx: any = {}, fields: Field[] = []) {
     },
   });
 }
+
+/**
+ * The values in `[...].includes(x)` or `[...].map(g=>g.field).includes(x)`, after
+ * partial evaluation. Throws if the call is anything else.
+ */
+function constantListValues({ callee, arguments: args }: any): any[] {
+  const isMember = (n: any, name?: string) =>
+    n?.type === "MemberExpression" &&
+    !n.computed &&
+    n.property.type === "Identifier" &&
+    (!name || n.property.name === name);
+  if (!isMember(callee, "includes") || args.length !== 1)
+    throw new Error("Unsupported call");
+  let list = callee.object;
+  let getValue = (el: any) => el;
+  if (list.type === "CallExpression") {
+    // user.usergroups_by_user.map(g=>g.group)
+    const fn = list.arguments[0];
+    if (
+      !isMember(list.callee, "map") ||
+      fn?.type !== "ArrowFunctionExpression" ||
+      fn.params.length !== 1 ||
+      fn.params[0].type !== "Identifier" ||
+      !isMember(fn.body) ||
+      fn.body.object.name !== fn.params[0].name
+    )
+      throw new Error("Unsupported list");
+    getValue = (el: any) =>
+      el?.properties?.find((p: any) => p.key.value === fn.body.property.name)
+        ?.value;
+    list = list.callee.object;
+  }
+  if (list.type !== "ArrayExpression") throw new Error("Unsupported list");
+  return list.elements.map((el: any) => {
+    const v = getValue(el);
+    if (v?.type !== "Literal") throw new Error("Unsupported list value");
+    return v.value;
+  });
+}
+
 /**
  * @param {string} expression
  * @throws {Error}
@@ -323,6 +363,16 @@ function jsexprToWhere(
     //console.log("before", ast);
     partiallyEvaluate(ast, extraCtx, fields);
     //console.log("after", JSON.stringify(ast, null, 2));
+    // only convert calls on their own or under && and ||: when negated, SQL
+    // would drop rows where the field is null
+    const filterCalls = new Set<any>();
+    const collectFilterCalls = (n: any) => {
+      if (n.type === "LogicalExpression") {
+        collectFilterCalls(n.left);
+        collectFilterCalls(n.right);
+      } else if (n.type === "CallExpression") filterCalls.add(n);
+    };
+    collectFilterCalls(ast);
     function symToWhere(whOrSym: Where | symbol): Where {
       if (typeof whOrSym === "symbol") {
         if (typeof whOrSym.description !== "string")
@@ -411,6 +461,24 @@ function jsexprToWhere(
         NewExpression({ callee }: any) {
           if (callee.name === "Date") return new Date();
           throw new Error("Unknown new expression");
+        },
+        CallExpression() {
+          if (!filterCalls.has(node))
+            throw new Error("Unsupported call position");
+          const values = constantListValues(node);
+          const arg: any = compile((node as any).arguments[0]);
+          // a field, or a joined field such as project?.team
+          const matches =
+            typeof arg === "function"
+              ? arg
+              : typeof arg === "symbol"
+                ? (val: any) => ({ [arg.description!]: val })
+                : null;
+          const hasNull = values.includes(null);
+          if (!matches || (hasNull && typeof arg === "function"))
+            throw new Error("Unsupported includes");
+          const inList = matches({ in: values.filter((v) => v !== null) });
+          return hasNull ? { or: [inList, matches(null)] } : inList;
         },
         ChainExpression() {
           return compile(node.expression!);
