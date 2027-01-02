@@ -359,13 +359,18 @@ const FieldElem = ({ connectors, fields, field_view_options }) => {
       icon="fas fa-asterisk"
       title={t("Field")}
       label="Field"
+      disable={fields.length === 0}
     >
       <Field
-        name={fields[0].name}
+        name={fields[0]?.name}
         block={false}
         textStyle={""}
         configuration={{}}
-        fieldview={fields[0].is_fkey ? "" : field_view_options[fields[0].name][0]}
+        fieldview={
+          !fields[0] || fields[0].is_fkey
+            ? ""
+            : field_view_options[fields[0].name][0]
+        }
       />
     </WrapElem>
   );
